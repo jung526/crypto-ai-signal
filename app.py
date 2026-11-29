@@ -1,4 +1,7 @@
 import hmac
+import hashlib
+import base64
+from urllib.parse import urlencode
 import time
 from datetime import datetime, timezone, timedelta
 import requests
@@ -6,11 +9,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V4.3', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V4.4', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
-FRAMES = {'15분': ('15m', 900), '30분': ('30m', 1800), '1시간': ('1H', 3600)}
+FRAMES = {'15분': ('15m', 900), '30분': ('30m', 1800), '1시간': ('1H', 3600), '4시간': ('4H', 14400)}
 COINS = ['BTC','XRP','ETH','SOL','BNB','DOGE','ADA','SUI','LINK','AVAX','LTC','BCH','TRX','DOT','AAVE','NEAR','OP','SEI','ARB','TON']
 try:
     password = str(st.secrets.get('APP_PASSWORD',''))
@@ -114,6 +117,9 @@ def styled_signals(df, column):
     fn=style.map if hasattr(style,'map') else style.applymap
     return fn(lambda v: 'color: '+signal_color(v)+'; font-weight: bold',subset=[column]).format(precision=2,na_rep='—')
 
+def quality(d,rsi,vol):
+    return bool(np.isfinite(rsi) and np.isfinite(vol) and vol>=1.0 and (50<=rsi<=70 if d==1 else 30<=rsi<=50))
+
 def analyze(symbol):
     result={}; errors=[]
     for name,(interval,seconds) in FRAMES.items():
@@ -127,10 +133,14 @@ def analyze(symbol):
             result[name]={'event':event,'다이버전스':event['label']+' '+event['state'] if event else '없음','score':score,'StochK':r.StochK,'StochD':r.StochD,'구름 상단':max(r.CloudA,r.CloudB),'구름 하단':min(r.CloudA,r.CloudB),'RSI':r.RSI,'EMA20':r.EMA20,'EMA50':r.EMA50,'MACD':r.MACD,'거래량 배율':r.vol_ratio,'ATR':r.ATR,'지지 참고':x.low.tail(20).min(),'저항 참고':x.high.tail(20).max(),'종가':r.close,'ts':r.ts}
         except Exception as e: errors.append(f'{name}: {e}')
     direction='데이터 부족'; bias=np.nan
-    if len(result)==3:
+    if len(result)==4:
         scores=[result[k]['score'] for k in FRAMES]
-        bias=50+10*sum(s*w for s,w in zip(scores,[.25,.35,.4]))
+        bias=50+10*sum(s*w for s,w in zip(scores,[.20,.25,.30,.25]))
         direction='롱 관심' if all(s>=2 for s in scores) else '숏 관심' if all(s<=-2 for s in scores) else '롱 진입 대기' if scores[1]>=2 and scores[2]>=2 else '숏 진입 대기' if scores[1]<=-2 and scores[2]<=-2 else '관망'
+        if direction in ('롱 관심','숏 관심'):
+            d=1 if direction=='롱 관심' else -1
+            r=result['15분']
+            if not quality(d,r['RSI'],r['거래량 배율']): direction='롱 진입 대기' if d==1 else '숏 진입 대기'
     return result,direction,bias,errors
 
 @st.cache_data(ttl=25,show_spinner=False)
@@ -158,8 +168,8 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V4.3')
-st.caption('Bitget USDT 선물 | 15분 · 30분 · 1시간 | 자동매매 없음')
+st.title('📈 CRYPTO AI SIGNAL V4.4')
+st.caption('Bitget USDT 선물 | 15분 · 30분 · 1시간 · 4시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
     sound=st.toggle('신호 소리 알림',value=False)
@@ -252,6 +262,7 @@ def technical(snap):
         fig=go.Figure(go.Candlestick(x=ts,open=raw.open,high=raw.high,low=raw.low,close=raw.close,name='가격',increasing_line_color=LONG_COLOR,increasing_fillcolor=LONG_COLOR,decreasing_line_color=SHORT_COLOR,decreasing_fillcolor=SHORT_COLOR))
         for k in ['EMA20','EMA50','CloudA','CloudB']: fig.add_scatter(x=ts,y=raw[k],name=k,mode='lines')
         event=result.get(chart_tf,{}).get('event')
+        if direction and not quality(direction,r.RSI,r.vol_ratio): direction=0
         if event and event['state']!='무효':
             fig.add_scatter(x=[pd.to_datetime(event['pivot_ts'],unit='ms',utc=True).tz_convert(KST)],y=[event['pivot_price']],mode='markers+text',text=[event['label']+' '+event['state']],textposition='top center',marker=dict(size=15,symbol='triangle-up' if event['label']=='상승' else 'triangle-down',color=LONG_COLOR if event['label']=='상승' else SHORT_COLOR),name='다이버전스 피벗')
         fig.update_layout(height=360,margin=dict(l=5,r=5,t=10,b=5),xaxis_rangeslider_visible=False)
@@ -351,7 +362,8 @@ def backtest(sym, fee, slip, days, end):
             if name=='15분':
                 if j not in event_cache: event_cache[j]=divergence(frames[name].iloc[max(0,j-240):j],sec)
                 event=event_cache[j]
-        direction=1 if len(scores)==3 and all(s>=2 for s in scores) else -1 if len(scores)==3 and all(s<=-2 for s in scores) else 0
+        direction=1 if len(scores)==4 and all(s>=2 for s in scores) else -1 if len(scores)==4 and all(s<=-2 for s in scores) else 0
+        if direction and not quality(direction,r.RSI,r.vol_ratio): direction=0
         if event and event['state']!='무효' and ((direction==1 and event['label']=='하락') or (direction==-1 and event['label']=='상승')): direction=0
         if pos is None and direction and direction!=last_signal:
             p=float(nxt.open)*(1+direction*slip); stop=min(r.close-1.5*r.ATR,x.low.iloc[i-19:i+1].min()) if direction==1 else max(r.close+1.5*r.ATR,x.high.iloc[i-19:i+1].max())
@@ -370,15 +382,42 @@ def backtest(sym, fee, slip, days, end):
                 pos=None
     return pd.DataFrame(trades),pos is not None,int((x.ts>=test_start).sum())
 
-st.subheader('과거 신호 백테스트 V4.3')
-st.caption('15분 완료봉 기준 7·30·90일. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가 진입, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
-days=st.selectbox('검증 기간 (일)',[7,30,90])
+def private_get(path, params):
+    key=str(st.secrets['BITGET_API_KEY']); secret=str(st.secrets['BITGET_SECRET_KEY']); phrase=str(st.secrets['BITGET_PASSPHRASE'])
+    ts=str(int(time.time()*1000)); query=urlencode(params); target=path+('?' + query if query else '')
+    sig=base64.b64encode(hmac.new(secret.encode(),(ts+'GET'+target).encode(),hashlib.sha256).digest()).decode()
+    response=requests.get(BASE+target,headers={'ACCESS-KEY':key,'ACCESS-SIGN':sig,'ACCESS-TIMESTAMP':ts,'ACCESS-PASSPHRASE':phrase,'locale':'en-US'},timeout=10)
+    j=response.json()
+    if j.get('code')!='00000': raise ValueError('Bitget 응답 코드: '+str(j.get('code')))
+    return j.get('data')
+
+st.subheader('내 Bitget 선물 계정 (읽기 전용)')
+st.caption('클래식 USDT 선물 계정용. 주문 및 이체 기능 없음. 계정 정보는 공유 캐시에 저장하지 않습니다.')
+if st.button('내 계정 조회'):
+    try:
+        accounts=private_get('/api/v2/mix/account/accounts',{'productType':'USDT-FUTURES'})
+        positions=private_get('/api/v2/mix/position/all-position',{'productType':'USDT-FUTURES','marginCoin':'USDT'})
+        st.dataframe(pd.DataFrame([{'통화':a.get('marginCoin'),'총자산':a.get('accountEquity'),'가용잔액':a.get('available'),'미실현손익':a.get('unrealizedPL')} for a in accounts or []]),hide_index=True)
+        rows=[]
+        for a in positions or []:
+            if not num(a.get('total'))>0: continue
+            mark=num(a.get('markPrice')); liq=num(a.get('liquidationPrice'))
+            rows.append({'종목':a.get('symbol'),'방향':'롱' if a.get('holdSide')=='long' else '숏' if a.get('holdSide')=='short' else '미확인','수량':a.get('total'),'진입가':a.get('openPriceAvg'),'레버리지':a.get('leverage'),'표시가격':mark,'청산가':liq,'미실현손익':a.get('unrealizedPL'),'청산 거리(%)':abs(mark-liq)/mark*100 if mark>0 and liq>0 else np.nan})
+        if rows: st.dataframe(styled_signals(pd.DataFrame(rows),'방향'),hide_index=True)
+        else: st.info('조회된 보유 포지션 없음')
+    except KeyError: st.warning('Streamlit Secrets에 API 정보 3개를 등록하세요.')
+    except ValueError as e: st.error(str(e) if str(e).startswith('Bitget 응답 코드:') else '응답 처리 실패')
+    except Exception: st.error('계정 조회 실패. API 권한, 계정 유형, 연결 상태를 확인하세요.')
+
+st.subheader('과거 신호 백테스트 V4.4')
+st.caption('15분 완료봉 기준 7·30일. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가 진입, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
+days=st.selectbox('검증 기간 (일)',[7,30])
 coins=st.multiselect('검증 종목',['BTC','XRP','ETH','ADA'],default=['BTC','XRP','ETH','ADA'])
 fee=st.number_input('편도 수수료 (%)',0.0,1.0,0.06,0.01,key='bt_fee')
 slip=st.number_input('편도 슬리피지 (%)',0.0,1.0,0.02,0.01,key='bt_slip')
 if st.button('백테스트 실행',disabled=not coins):
     end=int(time.time()//900)*900000
-    st.session_state.pop('bt43',None)
+    st.session_state.pop('bt44',None)
     results={}; errors=[]
     started=time.monotonic()
     bar=st.progress(0)
@@ -390,9 +429,9 @@ if st.button('백테스트 실행',disabled=not coins):
             except Exception as e: errors.append(f'{coin}: {e}')
         bar.progress((i+1)/len(coins))
     status.success(f'검증 종료: 성공 {len(results)} / 실패 {len(errors)} · {time.monotonic()-started:.0f}초')
-    st.session_state['bt43']=(results,errors,days,fee,slip,end)
-if 'bt43' in st.session_state:
-    results,errors,d,f,s,end=st.session_state['bt43']
+    st.session_state['bt44']=(results,errors,days,fee,slip,end)
+if 'bt44' in st.session_state:
+    results,errors,d,f,s,end=st.session_state['bt44']
     if (d,f,s,set(results)|{e.split(':')[0] for e in errors}) != (days,fee,slip,set(coins)):
         st.warning('아래는 이전 실행 결과입니다. 현재 설정으로 다시 실행하세요.')
     st.caption(f'{d}일 | 편도 수수료 {f}% / 슬리피지 {s}% | 종료 {pd.to_datetime(end,unit="ms",utc=True).tz_convert(KST)}')
