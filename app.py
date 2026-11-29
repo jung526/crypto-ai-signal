@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V3.2', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V3.3', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
@@ -103,11 +103,16 @@ def divergence(x, seconds):
 LONG_COLOR='#DC2626'
 SHORT_COLOR='#2563EB'
 def signal_color(value):
+    if '보류' in str(value): return '#D97706'
     return LONG_COLOR if '롱' in str(value) else SHORT_COLOR if '숏' in str(value) else '#64748B'
+def entry_block(result, direction):
+    event=result.get('15분',{}).get('event')
+    return bool(event and event['state']!='무효' and ((direction=='롱 관심' and event['label']=='하락') or (direction=='숏 관심' and event['label']=='상승')))
+
 def styled_signals(df, column):
     style=df.style
     fn=style.map if hasattr(style,'map') else style.applymap
-    return fn(lambda v: 'color: '+signal_color(v)+'; font-weight: bold',subset=[column])
+    return fn(lambda v: 'color: '+signal_color(v)+'; font-weight: bold',subset=[column]).format(precision=2,na_rep='—')
 
 def analyze(symbol):
     result={}; errors=[]
@@ -148,7 +153,7 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a+b<=0: raise ValueError('ratio unavailable')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V3.2')
+st.title('📈 CRYPTO AI SIGNAL V3.3')
 st.caption('Bitget USDT 선물 | 5분 · 15분 · 1시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
@@ -169,9 +174,11 @@ def live():
     try:
         data=tickers()
         st.subheader('실시간 시세 (5초 조회)')
-        for col,coin in zip(st.columns(4),['BTC','XRP','ETH','ADA']):
-            t=data.get(coin+'USDT',{})
-            col.metric(coin,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
+        for pair in [('BTC','XRP'),('ETH','ADA')]:
+            cols=st.columns(2)
+            for col,coin in zip(cols,pair):
+                t=data.get(coin+'USDT',{})
+                col.metric(coin,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
         t=data.get(symbol,{})
         if selected not in ['BTC','XRP','ETH','ADA']:
             st.metric(symbol,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
@@ -199,8 +206,8 @@ def technical():
     try:
         ratio=long_short(symbol)
         st.markdown('롱/숏 계정 비율: <span style="color:#DC2626">'+ratio.split(' / ')[0]+'</span> / <span style="color:#2563EB">'+ratio.split(' / ')[1]+'</span>',unsafe_allow_html=True)
-    except Exception:
-        st.caption('롱/숏 비율 조회 불가')
+    except Exception as e:
+        st.caption(f'롱/숏 비율 조회 불가: {e}')
     try:
         raw=candles(symbol,'5m'); closed=raw[raw.ts+300000<=now*1000]
         change=(closed.close.iloc[-1]/closed.close.iloc[-2]-1)*100
@@ -208,10 +215,14 @@ def technical():
     except Exception: pass
     for name,frame in result.items():
         if frame['거래량 배율']>=2: st.warning(f"{name} 거래량 급증: {frame['거래량 배율']:.2f}배")
-    st.markdown(f'종합 판단: <strong style="color:{signal_color(direction)}">{direction}</strong> · 방향성 지수 {fmt(bias)}',unsafe_allow_html=True)
+    if entry_block(result,direction): st.warning('종합 진입 판단: 신규 진입 보류')
+    st.markdown(f'추세 판단: <strong style="color:{signal_color(direction)}">{direction}</strong> · 방향성 지수 {fmt(bias)}',unsafe_allow_html=True)
     for name,frame in result.items():
         event=frame['event']
-        if not event or event['state']=='무효': continue
+        if not event: continue
+        if event['state']=='무효':
+            st.caption(f"{name} {event['label']} 다이버전스 무효화")
+            continue
         age=max(0,int((now-event['detected'])/60))
         stamp=datetime.fromtimestamp(event['detected'],KST).strftime('%m-%d %H:%M')
         bearish=event['label']=='하락'
@@ -240,7 +251,7 @@ def technical():
         st.line_chart(raw.close); st.caption('캔들 차트는 plotly 설치 필요')
     except Exception as e: st.warning(f'차트 조회 실패: {e}')
     opposite=result.get('15분',{}).get('event')
-    blocked=bool(opposite and opposite['state']!='무효' and ((direction=='롱 관심' and opposite['label']=='하락') or (direction=='숏 관심' and opposite['label']=='상승')))
+    blocked=entry_block(result,direction)
     if blocked: st.warning('15분봉 반대 다이버전스: 신규 진입 시나리오 보류')
     if direction in ['롱 관심','숏 관심'] and not blocked:
         r=result['5분']; p=r['종가']; atr=r['ATR']; long=direction=='롱 관심'
@@ -251,7 +262,7 @@ def technical():
             st.subheader('가격 시나리오 (완료된 5분봉 기준)')
             st.markdown(f'<strong style="color:{signal_color(direction)}">{direction}</strong>',unsafe_allow_html=True)
             st.table(pd.DataFrame({'항목':['진입 참고','손절 참고','1차 목표','2차 목표'],'USDT':[fmt(p),fmt(stop),fmt(targets[0]),fmt(targets[1])]}))
-            st.caption(f'손절 거리 {risk/p*100:.2f}% · 수수료 및 슬리피지 미반영')
+            st.caption(f'손절 거리 {risk/p*100:.2f}% · 목표 손익비 1:1.5 / 1:2.5 · 수수료 및 슬리피지 미반영')
     elif not blocked: st.info('시간봉 방향 불일치 또는 데이터 부족: 진입 시나리오 보류')
     st.caption('분석 갱신 KST '+datetime.now(KST).strftime('%H:%M:%S')+' · 완료된 봉 기준')
 technical()
@@ -261,8 +272,10 @@ st.subheader('주요 코인 자동 스캔')
 def scan_all():
     output=[]
     for coin in ['BTC','XRP','ETH','ADA']:
-        _,direction,bias,errors=analyze(coin+'USDT')
-        output.append({'코인':coin,'신호':direction,'방향성':bias,'오류':'; '.join(errors)})
+        frames,direction,bias,errors=analyze(coin+'USDT')
+        event=frames.get('15분',{}).get('event')
+        if entry_block(frames,direction): direction='신규 진입 보류'
+        output.append({'코인':coin,'신호':direction,'방향성':bias,'15분 다이버전스':event['label']+' '+event['state'] if event else '없음','오류':'; '.join(errors)})
         # Collect OI history for all four coins, even when not selected.
         oi,funding=derivatives(coin+'USDT'); now=time.time()
         hist=st.session_state.setdefault('oi_history',{}).setdefault(coin+'USDT',[])
@@ -272,7 +285,7 @@ def scan_all():
     st.caption('스캔 KST '+datetime.now(KST).strftime('%H:%M:%S'))
     signals={r['코인']:r['신호'] for r in output}
     old=st.session_state.get('scan_signals',{})
-    changed=[k for k,v in signals.items() if v in ('롱 관심','숏 관심') and old.get(k)!=v]
+    changed=[k for k,v in signals.items() if v in ('롱 관심','숏 관심','신규 진입 보류') and old.get(k)!=v]
     st.session_state.scan_signals=signals
     if sound and changed:
         import io,wave
