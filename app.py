@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V4.2', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V4.2.1', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
@@ -158,7 +158,7 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V4.2')
+st.title('📈 CRYPTO AI SIGNAL V4.2.1')
 st.caption('Bitget USDT 선물 | 5분 · 15분 · 1시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
@@ -330,15 +330,15 @@ def historical(sym, interval, sec, start, end):
 @st.cache_data(ttl=3600,show_spinner=False)
 def backtest(sym, fee, slip, days, end):
     frames={}
-    start=end-days*86400000
+    test_start=end-days*86400000
     for name,(interval,seconds) in FRAMES.items():
         step=seconds*1000
-        raw=historical(sym,interval,seconds,(start//step-240)*step,end//step*step)
+        raw=historical(sym,interval,seconds,(test_start//step-240)*step,end//step*step)
         frames[name]=indicators(raw)
     times={k:v.ts.to_numpy()+FRAMES[k][1]*1000 for k,v in frames.items()}
     event_cache={}
     x=frames['5분']; trades=[]; pos=None; last_signal=None
-    for i in range(max(80,int(np.searchsorted(x.ts.to_numpy(),start))-1),len(x)-1):
+    for i in range(max(80,int(np.searchsorted(x.ts.to_numpy(),test_start))-1),len(x)-1):
         r=x.iloc[i]; nxt=x.iloc[i+1]; end=r.ts+300000
         scores=[]; event=None
         for name,(_,sec) in FRAMES.items():
@@ -357,18 +357,18 @@ def backtest(sym, fee, slip, days, end):
             if risk>0 and min(p,stop,target)>0: pos=(direction,p,stop,target,nxt.ts)
         last_signal=direction
         if pos:
-            d,p,stop,target,start=pos
+            d,p,stop,target,entry_ts=pos
             hit_stop=nxt.low<=stop if d==1 else nxt.high>=stop
             hit_target=nxt.high>=target if d==1 else nxt.low<=target
             if hit_stop or hit_target:
                 exit_price=(min(stop,nxt.open) if d==1 else max(stop,nxt.open)) if hit_stop else target
                 exit_price*=1-d*slip
                 ret=d*(exit_price-p)/p-fee*(1+exit_price/p)
-                trades.append({'진입 KST':pd.to_datetime(start,unit='ms',utc=True).tz_convert(KST).strftime('%m-%d %H:%M'),'방향':'롱' if d==1 else '숏','순손익(%)':ret*100,'종료':'손절' if hit_stop else '목표'})
+                trades.append({'진입 KST':pd.to_datetime(entry_ts,unit='ms',utc=True).tz_convert(KST).strftime('%m-%d %H:%M'),'방향':'롱' if d==1 else '숏','순손익(%)':ret*100,'종료':'손절' if hit_stop else '목표'})
                 pos=None
-    return pd.DataFrame(trades),pos is not None,int((x.ts>=start).sum())
+    return pd.DataFrame(trades),pos is not None,int((x.ts>=test_start).sum())
 
-st.subheader('과거 신호 백테스트 V4.2')
+st.subheader('과거 신호 백테스트 V4.2.1')
 st.caption('완료봉 기준 7·30·90일. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가 진입, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
 days=st.selectbox('검증 기간 (일)',[7,30,90])
 coins=st.multiselect('검증 종목',['BTC','XRP','ETH','ADA'],default=[symbol.replace('USDT','')])
@@ -383,9 +383,9 @@ if st.button('백테스트 실행',disabled=not coins):
             try: results[coin]=backtest(coin+'USDT',fee/100,slip/100,days,end)
             except Exception as e: errors.append(f'{coin}: {e}')
         bar.progress((i+1)/len(coins))
-    st.session_state['bt42']=(results,errors,days,fee,slip,end)
-if 'bt42' in st.session_state:
-    results,errors,d,f,s,end=st.session_state['bt42']
+    st.session_state['bt421']=(results,errors,days,fee,slip,end)
+if 'bt421' in st.session_state:
+    results,errors,d,f,s,end=st.session_state['bt421']
     st.caption(f'{d}일 | 편도 수수료 {f}% / 슬리피지 {s}% | 종료 {pd.to_datetime(end,unit="ms",utc=True).tz_convert(KST)}')
     for e in errors: st.error(e)
     summary=[]; curves={}
