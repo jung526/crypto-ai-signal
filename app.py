@@ -6,11 +6,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V2.1', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V3.0', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
-FRAMES = {'15분': ('15m', 900), '1시간': ('1H', 3600), '4시간': ('4H', 14400)}
+FRAMES = {'5분': ('5m', 300), '15분': ('15m', 900), '1시간': ('1H', 3600)}
 COINS = ['BTC','XRP','ETH','SOL','BNB','DOGE','ADA','SUI','LINK','AVAX','LTC','BCH','TRX','DOT','AAVE','NEAR','OP','SEI','ARB','TON']
 try:
     password = str(st.secrets.get('APP_PASSWORD',''))
@@ -70,6 +70,13 @@ def indicators(x):
     x['signal']=x.MACD.ewm(span=9,adjust=False).mean()
     x['ATR']=pd.concat([x.high-x.low,(x.high-c.shift()).abs(),(x.low-c.shift()).abs()],axis=1).max(axis=1).ewm(alpha=1/14,adjust=False).mean()
     x['vol_ratio']=x.volume/x.volume.shift().rolling(20).mean().replace(0,np.nan)
+    lo=x.RSI.rolling(14).min(); hi=x.RSI.rolling(14).max()
+    x['StochK']=(100*(x.RSI-lo)/(hi-lo).replace(0,np.nan)).rolling(3).mean()
+    x['StochD']=x.StochK.rolling(3).mean()
+    x['Tenkan']=(x.high.rolling(9).max()+x.low.rolling(9).min())/2
+    x['Kijun']=(x.high.rolling(26).max()+x.low.rolling(26).min())/2
+    x['CloudA']=((x.Tenkan+x.Kijun)/2).shift(26)
+    x['CloudB']=((x.high.rolling(52).max()+x.low.rolling(52).min())/2).shift(26)
     return x
 
 def analyze(symbol):
@@ -78,16 +85,16 @@ def analyze(symbol):
         try:
             raw=candles(symbol,interval)
             x=raw[raw.ts+seconds*1000<=time.time()*1000]
-            if len(x)<60: raise ValueError('봉 데이터 부족')
+            if len(x)<80: raise ValueError('봉 데이터 부족')
             x=indicators(x); r=x.iloc[-1]
             score=sum(int(a>b)-int(a<b) for a,b in [(r.close,r.EMA20),(r.EMA20,r.EMA50),(r.MACD,r.signal)])+int(r.RSI>=55)-int(r.RSI<=45)
-            result[name]={'score':score,'RSI':r.RSI,'EMA20':r.EMA20,'EMA50':r.EMA50,'MACD':r.MACD,'거래량 배율':r.vol_ratio,'ATR':r.ATR,'지지 참고':x.low.tail(20).min(),'저항 참고':x.high.tail(20).max(),'종가':r.close,'ts':r.ts}
+            result[name]={'score':score,'StochK':r.StochK,'StochD':r.StochD,'구름 상단':max(r.CloudA,r.CloudB),'구름 하단':min(r.CloudA,r.CloudB),'RSI':r.RSI,'EMA20':r.EMA20,'EMA50':r.EMA50,'MACD':r.MACD,'거래량 배율':r.vol_ratio,'ATR':r.ATR,'지지 참고':x.low.tail(20).min(),'저항 참고':x.high.tail(20).max(),'종가':r.close,'ts':r.ts}
         except Exception as e: errors.append(f'{name}: {e}')
     direction='데이터 부족'; bias=np.nan
     if len(result)==3:
         scores=[result[k]['score'] for k in FRAMES]
         bias=50+10*sum(s*w for s,w in zip(scores,[.25,.35,.4]))
-        direction='롱 관심' if all(s>=2 for s in scores) else '숏 관심' if all(s<=-2 for s in scores) else '관망'
+        direction='롱 관심' if all(s>=2 for s in scores) else '숏 관심' if all(s<=-2 for s in scores) else '롱 진입 대기' if scores[1]>=2 and scores[2]>=2 else '숏 진입 대기' if scores[1]<=-2 and scores[2]<=-2 else '관망'
     return result,direction,bias,errors
 
 @st.cache_data(ttl=28,show_spinner=False)
@@ -100,8 +107,8 @@ def derivatives(symbol):
         except Exception: vals.append(np.nan)
     return vals
 
-st.title('📈 CRYPTO AI SIGNAL V2.1')
-st.caption('Bitget USDT 선물 | 15분 · 1시간 · 4시간 | 자동매매 없음')
+st.title('📈 CRYPTO AI SIGNAL V3.0')
+st.caption('Bitget USDT 선물 | 5분 · 15분 · 1시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
     selected=st.selectbox('분석 종목',COINS)
@@ -120,11 +127,12 @@ def live():
     try:
         data=tickers()
         st.subheader('실시간 시세 (5초 조회)')
-        for col,coin in zip(st.columns(3),['BTC','XRP','ETH']):
+        for col,coin in zip(st.columns(4),['BTC','XRP','ETH','ADA']):
             t=data.get(coin+'USDT',{})
             col.metric(coin,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
         t=data.get(symbol,{})
-        st.metric(symbol,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
+        if selected not in ['BTC','XRP','ETH','ADA']:
+            st.metric(symbol,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
         st.caption('조회 시각 KST '+datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S'))
     except Exception as e: st.error(f'시세 조회 실패: {e}')
 live()
@@ -135,10 +143,18 @@ def technical():
     result,direction,bias,errors=analyze(symbol)
     oi,funding=derivatives(symbol)
     a,b=st.columns(2); a.metric('OI',fmt(oi)); b.metric('펀딩비',fmt(funding)+'%' if np.isfinite(funding) else '조회 불가')
+    previous=st.session_state.get('deriv_'+symbol)
+    if previous and time.time()-previous[0]>=25:
+        old_oi,old_funding=previous[1:]
+        if np.isfinite(oi) and np.isfinite(old_oi) and old_oi>0: st.write(f'OI 직전 조회 대비: {(oi/old_oi-1)*100:+.3f}%')
+        if np.isfinite(funding) and np.isfinite(old_funding): st.write(f'펀딩비 직전 조회 대비: {funding-old_funding:+.5f}%p')
+    if not previous or time.time()-previous[0]>=25: st.session_state['deriv_'+symbol]=(time.time(),oi,funding)
+    for name,frame in result.items():
+        if frame['거래량 배율']>=2: st.warning(f"{name} 거래량 급증: {frame['거래량 배율']:.2f}배")
     st.write('종합 판단: **'+direction+'** · 방향성 지수 '+fmt(bias))
     table=[]
     for k,r in result.items():
-        table.append({'시간봉':k,'방향':'롱 우세' if r['score']>=2 else '숏 우세' if r['score']<=-2 else '중립',**{c:round(float(r[c]),6) for c in ['RSI','EMA20','EMA50','MACD','거래량 배율','지지 참고','저항 참고']}})
+        table.append({'시간봉':k,'방향':'롱 우세' if r['score']>=2 else '숏 우세' if r['score']<=-2 else '중립',**{c:round(float(r[c]),6) for c in ['RSI','StochK','StochD','EMA20','EMA50','MACD','구름 상단','구름 하단','거래량 배율','지지 참고','저항 참고']}})
     if table: st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True)
     for e in errors: st.warning(e)
     try:
@@ -146,7 +162,7 @@ def technical():
         raw=indicators(candles(symbol,FRAMES[chart_tf][0])).tail(100)
         ts=pd.to_datetime(raw.ts,unit='ms',utc=True).dt.tz_convert(KST)
         fig=go.Figure(go.Candlestick(x=ts,open=raw.open,high=raw.high,low=raw.low,close=raw.close,name='가격'))
-        for k in ['EMA20','EMA50']: fig.add_scatter(x=ts,y=raw[k],name=k,mode='lines')
+        for k in ['EMA20','EMA50','CloudA','CloudB']: fig.add_scatter(x=ts,y=raw[k],name=k,mode='lines')
         fig.update_layout(height=360,margin=dict(l=5,r=5,t=10,b=5),xaxis_rangeslider_visible=False)
         st.plotly_chart(fig,use_container_width=True)
     except ImportError:
@@ -155,12 +171,12 @@ def technical():
         st.line_chart(raw.close); st.caption('캔들 차트는 plotly 설치 필요')
     except Exception as e: st.warning(f'차트 조회 실패: {e}')
     if direction in ['롱 관심','숏 관심']:
-        r=result['15분']; p=r['종가']; atr=r['ATR']; long=direction=='롱 관심'
+        r=result['5분']; p=r['종가']; atr=r['ATR']; long=direction=='롱 관심'
         stop=min(p-1.5*atr,r['지지 참고']) if long else max(p+1.5*atr,r['저항 참고'])
         risk=abs(p-stop); sign=1 if long else -1
         targets=[p+sign*risk*1.5,p+sign*risk*2.5]
         if risk>0 and min(p,stop,*targets)>0:
-            st.subheader('가격 시나리오 (완료된 15분봉 기준)')
+            st.subheader('가격 시나리오 (완료된 5분봉 기준)')
             st.write({'진입 참고':fmt(p),'손절 참고':fmt(stop),'1차 목표':fmt(targets[0]),'2차 목표':fmt(targets[1])})
             st.caption(f'손절 거리 {risk/p*100:.2f}% · 수수료 및 슬리피지 미반영')
     else: st.info('시간봉 방향 불일치 또는 데이터 부족: 진입 시나리오 보류')
@@ -168,7 +184,7 @@ def technical():
 technical()
 
 st.subheader('주요 코인 스캔')
-scan=st.multiselect('스캔 종목',COINS,default=['BTC','XRP','ETH','SOL','SUI'])
+scan=st.multiselect('스캔 종목',COINS,default=['BTC','XRP','ETH','ADA','SOL','SUI'])
 if st.button('스캔 실행'):
     output=[]
     for coin in scan:
@@ -180,4 +196,4 @@ if st.button('스캔 실행'):
 if 'scan_output' in st.session_state:
     st.caption('스캔 시각 KST '+st.session_state.scan_time)
     st.dataframe(pd.DataFrame(st.session_state.scan_output),hide_index=True)
-st.caption('방향성 지수는 검증된 확률이 아닙니다. 화면이 열려 있을 때만 자동 갱신됩니다. OI 증감 및 외부 알림은 미구현입니다. 레버리지 거래는 손절 전에 청산될 수 있습니다.')
+st.caption('방향성 지수는 검증된 확률이 아닙니다. 화면이 열려 있을 때만 자동 갱신됩니다. OI 증감은 세션 내 직전 조회 대비이며 외부 알림은 미구현입니다. 레버리지 거래는 손절 전에 청산될 수 있습니다.')
