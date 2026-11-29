@@ -1,291 +1,183 @@
-
+import hmac
 import time
+from datetime import datetime, timezone, timedelta
 import requests
 import numpy as np
 import pandas as pd
 import streamlit as st
-from datetime import datetime, timezone
 
-BASE = "https://api.bitget.com"
-CATEGORY = "USDT-FUTURES"
-TIMEFRAMES = {"4시간": "4H", "일봉": "1D", "주봉": "1W"}
-DEFAULT_SYMBOLS = ["BTCUSDT", "XRPUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
-                   "DOGEUSDT", "ADAUSDT", "SUIUSDT", "LINKUSDT", "AVAXUSDT",
-                   "LTCUSDT", "BCHUSDT", "TRXUSDT", "DOTUSDT", "AAVEUSDT"]
-
-st.set_page_config(page_title="CRYPTO AI SIGNAL", page_icon="📈", layout="wide")
-
-# Cloud safety: protect the dashboard with an app password.
-# Set APP_PASSWORD in Streamlit Cloud -> App settings -> Secrets.
+st.set_page_config(page_title='CRYPTO AI SIGNAL V2.1', page_icon='📈', layout='wide')
+KST = timezone(timedelta(hours=9))
+BASE = 'https://api.bitget.com'
+CATEGORY = 'USDT-FUTURES'
+FRAMES = {'15분': ('15m', 900), '1시간': ('1H', 3600), '4시간': ('4H', 14400)}
+COINS = ['BTC','XRP','ETH','SOL','BNB','DOGE','ADA','SUI','LINK','AVAX','LTC','BCH','TRX','DOT','AAVE','NEAR','OP','SEI','ARB','TON']
 try:
-    APP_PASSWORD = st.secrets.get("APP_PASSWORD", "")
+    password = str(st.secrets.get('APP_PASSWORD',''))
 except Exception:
-    APP_PASSWORD = ""
-
-if not APP_PASSWORD:
-    st.error("앱 비밀번호가 아직 설정되지 않았습니다. 배포 설정의 Secrets에 APP_PASSWORD를 등록하세요.")
+    password = ''
+if not password:
+    st.error('Secrets에 APP_PASSWORD를 설정하세요.')
     st.stop()
-
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-
-if not st.session_state.authenticated:
-    st.title("🔐 CRYPTO AI SIGNAL 로그인")
-    entered = st.text_input("앱 비밀번호", type="password")
-    if st.button("로그인", type="primary"):
-        if entered == APP_PASSWORD:
+if not st.session_state.get('authenticated',False):
+    st.title('🔐 CRYPTO AI SIGNAL')
+    entered = st.text_input('앱 비밀번호',type='password')
+    if st.button('로그인'):
+        if hmac.compare_digest(entered.encode(),password.encode()):
             st.session_state.authenticated = True
             st.rerun()
         else:
-            st.error("비밀번호가 올바르지 않습니다.")
+            st.error('비밀번호 오류')
     st.stop()
 
-
-def api_get(path, params):
-    r = requests.get(BASE + path, params=params, timeout=12)
+def api(path, **params):
+    r = requests.get(BASE+path,params={'category':CATEGORY,**params},timeout=8)
     r.raise_for_status()
-    j = r.json()
-    if str(j.get("code", "00000")) != "00000":
-        raise RuntimeError(j.get("msg", "Bitget API error"))
-    return j.get("data")
+    j=r.json()
+    if j.get('code')!='00000':
+        raise RuntimeError(j.get('msg','API 오류'))
+    d=j.get('data')
+    return d.get('list',[]) if isinstance(d,dict) else (d or [])
 
-@st.cache_data(ttl=25, show_spinner=False)
-def get_tickers():
-    data = api_get("/api/v3/market/tickers", {"category": CATEGORY})
-    if isinstance(data, dict):
-        data = data.get("list", [])
-    return data or []
+def num(v):
+    try: return float(v)
+    except (ValueError,TypeError): return np.nan
 
-@st.cache_data(ttl=25, show_spinner=False)
-def get_candles(symbol, interval, limit=240):
-    # Weekly is assembled from daily candles because the documented v3 kline
-    # intervals include 1D but do not list 1W.
-    actual_interval = "1D" if interval == "1W" else interval
-    data = api_get("/api/v3/market/candles", {
-        "category": CATEGORY, "symbol": symbol,
-        "interval": actual_interval, "limit": str(limit)
-    })
-    if not data:
-        return pd.DataFrame()
-    df = pd.DataFrame(data, columns=["ts","open","high","low","close","volume","turnover"])
-    for c in ["open","high","low","close","volume","turnover"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["ts"] = pd.to_datetime(pd.to_numeric(df["ts"]), unit="ms", utc=True)
-    df = df.dropna().sort_values("ts").set_index("ts")
-    if interval == "1W":
-        df = df.resample("W-SUN").agg({
-            "open":"first", "high":"max", "low":"min",
-            "close":"last", "volume":"sum", "turnover":"sum"
-        }).dropna()
-    return df
+def fmt(v):
+    return f'{v:,.8g}' if np.isfinite(v) else '조회 불가'
 
-@st.cache_data(ttl=25, show_spinner=False)
-def get_oi(symbol):
-    try:
-        d = api_get("/api/v3/market/open-interest", {"category": CATEGORY, "symbol": symbol})
-        if isinstance(d, dict):
-            rows = d.get("list", [])
-            return float(rows[0]["openInterest"]) if rows else np.nan
-    except Exception:
-        pass
-    return np.nan
+@st.cache_data(ttl=4,show_spinner=False)
+def tickers():
+    return {r['symbol']:r for r in api('/api/v3/market/tickers') if r.get('symbol')}
 
-@st.cache_data(ttl=25, show_spinner=False)
-def get_funding(symbol):
-    try:
-        d = api_get("/api/v3/market/current-fund-rate", {"category": CATEGORY, "symbol": symbol})
-        if isinstance(d, list) and d:
-            return float(d[0].get("fundingRate", "nan")) * 100
-    except Exception:
-        pass
-    return np.nan
-
-def indicators(df):
-    x = df.copy()
-    close = x.close
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    x["rsi"] = 100 - 100/(1+rs)
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    x["macd"] = ema12 - ema26
-    x["signal"] = x.macd.ewm(span=9, adjust=False).mean()
-    x["ema20"] = close.ewm(span=20, adjust=False).mean()
-    x["ema50"] = close.ewm(span=50, adjust=False).mean()
-    x["ema200"] = close.ewm(span=200, adjust=False).mean()
-    mid = close.rolling(20).mean()
-    std = close.rolling(20).std()
-    x["bb_up"] = mid + 2*std
-    x["bb_low"] = mid - 2*std
-    x["vol_ma"] = x.volume.rolling(20).mean()
+@st.cache_data(ttl=28,show_spinner=False)
+def candles(symbol,interval):
+    data=api('/api/v3/market/candles',symbol=symbol,interval=interval,limit='240')
+    x=pd.DataFrame([r[:7] for r in data],columns=['ts','open','high','low','close','volume','turnover'])
+    x=x.apply(pd.to_numeric,errors='coerce').dropna().sort_values('ts').drop_duplicates('ts')
     return x
 
-def score_frame(df):
-    if len(df) < 60:
-        return None
-    x = indicators(df).dropna()
-    if x.empty:
-        return None
-    r = x.iloc[-1]
-    score, reasons = 0, []
-    if r.close > r.ema20:
-        score += 1; reasons.append("종가 > EMA20")
-    else:
-        score -= 1; reasons.append("종가 < EMA20")
-    if r.ema20 > r.ema50:
-        score += 1; reasons.append("EMA20 > EMA50")
-    else:
-        score -= 1; reasons.append("EMA20 < EMA50")
-    if r.macd > r.signal:
-        score += 1; reasons.append("MACD 골든 우위")
-    else:
-        score -= 1; reasons.append("MACD 데드 우위")
-    if r.rsi >= 55:
-        score += 1; reasons.append("RSI 강세")
-    elif r.rsi <= 45:
-        score -= 1; reasons.append("RSI 약세")
-    if r.volume > r.vol_ma:
-        reasons.append("거래량 20봉 평균 상회")
-    # Score maps to a transparent technical-bias index, not a calibrated probability.
-    bias = int(round(50 + score * 10))
-    bias = max(10, min(90, bias))
-    direction = "롱 우세" if score >= 2 else ("숏 우세" if score <= -2 else "중립")
-    return {
-        "price": float(r.close), "rsi": float(r.rsi),
-        "score": score, "bias": bias, "direction": direction,
-        "ema20": float(r.ema20), "ema50": float(r.ema50),
-        "macd": float(r.macd), "signal": float(r.signal),
-        "reasons": reasons, "high": float(x.high.tail(20).max()),
-        "low": float(x.low.tail(20).min())
-    }
+def indicators(x):
+    x=x.copy(); c=x.close; d=c.diff()
+    g=d.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    l=(-d.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    x['RSI']=100-100/(1+g/l.replace(0,np.nan))
+    x.loc[(l==0)&(g>0),'RSI']=100
+    x.loc[(l==0)&(g==0),'RSI']=50
+    x['EMA20']=c.ewm(span=20,adjust=False).mean()
+    x['EMA50']=c.ewm(span=50,adjust=False).mean()
+    x['MACD']=c.ewm(span=12,adjust=False).mean()-c.ewm(span=26,adjust=False).mean()
+    x['signal']=x.MACD.ewm(span=9,adjust=False).mean()
+    x['ATR']=pd.concat([x.high-x.low,(x.high-c.shift()).abs(),(x.low-c.shift()).abs()],axis=1).max(axis=1).ewm(alpha=1/14,adjust=False).mean()
+    x['vol_ratio']=x.volume/x.volume.shift().rolling(20).mean().replace(0,np.nan)
+    return x
 
-def analyze(symbol, label):
-    rows = []
-    for tf_name, interval in TIMEFRAMES.items():
-        df = get_candles(symbol, interval)
-        result = score_frame(df)
-        if result:
-            rows.append((tf_name, result))
-    if not rows:
-        return None
-    weights = {"4시간": 0.5, "일봉": 0.3, "주봉": 0.2}
-    total = sum(v["score"] * weights[k] for k, v in rows)
-    # Directional score is explicitly not a statistically validated probability.
-    strength = int(round(max(0, min(100, 50 + total * 10))))
-    if total >= 1.0:
-        signal = "롱 관심"
-    elif total <= -1.0:
-        signal = "숏 관심"
-    else:
-        signal = "관망"
-    oi, funding = get_oi(symbol), get_funding(symbol)
-    latest = rows[0][1]
-    # Illustrative levels based on recent 20-bar range and ATR-like proxy.
-    stop_long = latest["price"] * 0.985
-    target_long = latest["price"] * 1.025
-    stop_short = latest["price"] * 1.015
-    target_short = latest["price"] * 0.975
-    return {
-        "symbol": symbol, "name": label, "price": latest["price"],
-        "signal": signal, "bias": strength, "oi": oi, "funding": funding,
-        "timeframes": rows, "stop_long": stop_long, "target_long": target_long,
-        "stop_short": stop_short, "target_short": target_short
-    }
-
-st.title("📈 CRYPTO AI SIGNAL")
-st.caption("Bitget USDT 무기한 선물 · 4시간/일봉/주봉 기술적 분석 · 주문 실행 기능 없음")
-
-with st.sidebar:
-    st.header("설정")
-    scan_top = st.slider("자동 스캔 종목 수", 5, 40, 15)
-    custom = st.text_input("추가 심볼 (쉼표 구분)", "NEARUSDT, OPUSDT, SEIUSDT")
-    refresh = st.button("🔄 데이터 새로고침", use_container_width=True)
-    st.caption("데이터는 Bitget 공개 API에서 조회합니다. API 키 불필요.")
-    if refresh:
-        st.cache_data.clear()
-
-try:
-    tickers = get_tickers()
-    valid = {x.get("symbol"): x for x in tickers if x.get("symbol")}
-    # Prefer the liquid top symbols by quote turnover; always include BTC/XRP.
-    ranked = sorted(
-        [x for x in tickers if x.get("symbol","").endswith("USDT")],
-        key=lambda x: float(x.get("turnover24h") or 0), reverse=True
-    )
-    chosen = ["BTCUSDT", "XRPUSDT"]
-    for item in ranked:
-        s = item["symbol"]
-        if s not in chosen and len(chosen) < scan_top:
-            chosen.append(s)
-    extra = [s.strip().upper() for s in custom.split(",") if s.strip()]
-    for s in extra:
-        if s.endswith("USDT") and s not in chosen:
-            chosen.append(s)
-    st.caption(f"조회 시각: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (한국 기기 시간)")
-    st.info("상승/하락 수치는 백테스트로 검증된 확률이 아니라 지표 점수를 0~100으로 환산한 방향성 지수입니다.")
-    results = []
-    progress = st.progress(0)
-    status = st.empty()
-    for i, sym in enumerate(chosen):
-        status.write(f"분석 중: {sym} ({i+1}/{len(chosen)})")
+def analyze(symbol):
+    result={}; errors=[]
+    for name,(interval,seconds) in FRAMES.items():
         try:
-            res = analyze(sym, sym.replace("USDT",""))
-            if res:
-                results.append(res)
-        except Exception as e:
-            st.warning(f"{sym}: 데이터 조회 실패 ({e})")
-        progress.progress((i+1)/len(chosen))
-        time.sleep(0.06)
-    progress.empty(); status.empty()
+            raw=candles(symbol,interval)
+            x=raw[raw.ts+seconds*1000<=time.time()*1000]
+            if len(x)<60: raise ValueError('봉 데이터 부족')
+            x=indicators(x); r=x.iloc[-1]
+            score=sum(int(a>b)-int(a<b) for a,b in [(r.close,r.EMA20),(r.EMA20,r.EMA50),(r.MACD,r.signal)])+int(r.RSI>=55)-int(r.RSI<=45)
+            result[name]={'score':score,'RSI':r.RSI,'EMA20':r.EMA20,'EMA50':r.EMA50,'MACD':r.MACD,'거래량 배율':r.vol_ratio,'ATR':r.ATR,'지지 참고':x.low.tail(20).min(),'저항 참고':x.high.tail(20).max(),'종가':r.close,'ts':r.ts}
+        except Exception as e: errors.append(f'{name}: {e}')
+    direction='데이터 부족'; bias=np.nan
+    if len(result)==3:
+        scores=[result[k]['score'] for k in FRAMES]
+        bias=50+10*sum(s*w for s,w in zip(scores,[.25,.35,.4]))
+        direction='롱 관심' if all(s>=2 for s in scores) else '숏 관심' if all(s<=-2 for s in scores) else '관망'
+    return result,direction,bias,errors
 
-    if results:
-        dfout = pd.DataFrame([{
-            "코인": r["name"], "현재가": r["price"], "신호": r["signal"],
-            "방향성 지수": r["bias"], "OI": r["oi"],
-            "펀딩비(%)": r["funding"]
-        } for r in results]).sort_values("방향성 지수", ascending=False)
-        st.subheader("전체 스캔 결과")
-        st.dataframe(dfout, use_container_width=True, hide_index=True)
-        alerts = [r for r in results if r["signal"] != "관망"]
-        st.subheader("🚨 진입 관심 알림")
-        if alerts:
-            for r in sorted(alerts, key=lambda z: abs(z["bias"]-50), reverse=True):
-                color = "success" if r["signal"] == "롱 관심" else "error"
-                st.markdown(f":{color}[**{r['name']} — {r['signal']} · 방향성 지수 {r['bias']}/100**]")
-        else:
-            st.write("현재 설정한 기준을 충족한 진입 관심 신호가 없습니다. 관망이 우선입니다.")
+@st.cache_data(ttl=28,show_spinner=False)
+def derivatives(symbol):
+    vals=[]
+    for path,key,mult in [('open-interest','openInterest',1),('current-fund-rate','fundingRate',100)]:
+        try:
+            d=api('/api/v3/market/'+path,symbol=symbol)
+            vals.append(num(d[0].get(key))*mult if d else np.nan)
+        except Exception: vals.append(np.nan)
+    return vals
 
-        st.subheader("종목별 상세 분석")
-        names = [f'{r["name"]} ({r["symbol"]})' for r in results]
-        selected = st.selectbox("분석할 코인", names)
-        r = results[names.index(selected)]
-        a,b,c,d = st.columns(4)
-        a.metric("현재가", f'{r["price"]:,.6g}')
-        b.metric("방향성 지수", f'{r["bias"]}/100')
-        c.metric("OI", f'{r["oi"]:,.4g}' if np.isfinite(r["oi"]) else "데이터 없음")
-        d.metric("펀딩비", f'{r["funding"]:.5f}%' if np.isfinite(r["funding"]) else "데이터 없음")
-        detail = []
-        for tf, x in r["timeframes"]:
-            detail.append({
-                "시간봉": tf, "방향": x["direction"], "방향성 지수": x["bias"],
-                "RSI": round(x["rsi"],2), "EMA20": x["ema20"],
-                "EMA50": x["ema50"], "MACD": x["macd"],
-                "최근 20봉 고점": x["high"], "최근 20봉 저점": x["low"],
-                "근거": ", ".join(x["reasons"])
-            })
-        st.dataframe(pd.DataFrame(detail), use_container_width=True, hide_index=True)
-        st.markdown("**참고용 가격 시나리오 (현재가 대비 고정 폭, 지지·저항 확정값 아님)**")
-        p1,p2 = st.columns(2)
-        p1.success(f"롱 관찰: 손절 참고 {r['stop_long']:,.6g} · 목표 참고 {r['target_long']:,.6g}")
-        p2.error(f"숏 관찰: 손절 참고 {r['stop_short']:,.6g} · 목표 참고 {r['target_short']:,.6g}")
-        st.caption("진입 알림은 화면 내 신호 목록입니다. 백그라운드 푸시/텔레그램 알림은 별도 설정이 필요합니다.")
-    else:
-        st.error("분석할 데이터가 없습니다. 잠시 후 새로고침하거나 Bitget API 상태를 확인하세요.")
-except Exception as e:
-    st.error(f"Bitget 데이터 연결 실패: {e}")
-    st.write("네트워크에서 api.bitget.com 접속이 가능한지 확인하고 다시 실행하세요.")
+st.title('📈 CRYPTO AI SIGNAL V2.1')
+st.caption('Bitget USDT 선물 | 15분 · 1시간 · 4시간 | 자동매매 없음')
+with st.sidebar:
+    auto=st.toggle('자동 갱신',value=True)
+    selected=st.selectbox('분석 종목',COINS)
+    chart_tf=st.selectbox('차트 시간봉',list(FRAMES))
+    if st.button('새로고침'):
+        st.cache_data.clear(); st.rerun()
+    if st.button('로그아웃'):
+        st.session_state.authenticated=False; st.rerun()
+symbol=selected+'USDT'
+if not hasattr(st,'fragment'):
+    st.error('Streamlit 1.37 이상이 필요합니다. requirements.txt를 업데이트하세요.')
+    st.stop()
 
-st.divider()
-st.caption("주의: 투자 조언이 아니며, 레버리지 선물은 원금 전액 손실 및 강제청산 위험이 있습니다. 신호만으로 진입하지 말고 별도 손절·포지션 크기 관리가 필요합니다.")
+@st.fragment(run_every=5 if auto else None)
+def live():
+    try:
+        data=tickers()
+        st.subheader('실시간 시세 (5초 조회)')
+        for col,coin in zip(st.columns(3),['BTC','XRP','ETH']):
+            t=data.get(coin+'USDT',{})
+            col.metric(coin,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
+        t=data.get(symbol,{})
+        st.metric(symbol,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
+        st.caption('조회 시각 KST '+datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S'))
+    except Exception as e: st.error(f'시세 조회 실패: {e}')
+live()
+
+@st.fragment(run_every=30 if auto else None)
+def technical():
+    st.subheader(symbol+' 상세 분석')
+    result,direction,bias,errors=analyze(symbol)
+    oi,funding=derivatives(symbol)
+    a,b=st.columns(2); a.metric('OI',fmt(oi)); b.metric('펀딩비',fmt(funding)+'%' if np.isfinite(funding) else '조회 불가')
+    st.write('종합 판단: **'+direction+'** · 방향성 지수 '+fmt(bias))
+    table=[]
+    for k,r in result.items():
+        table.append({'시간봉':k,'방향':'롱 우세' if r['score']>=2 else '숏 우세' if r['score']<=-2 else '중립',**{c:round(float(r[c]),6) for c in ['RSI','EMA20','EMA50','MACD','거래량 배율','지지 참고','저항 참고']}})
+    if table: st.dataframe(pd.DataFrame(table),hide_index=True,use_container_width=True)
+    for e in errors: st.warning(e)
+    try:
+        import plotly.graph_objects as go
+        raw=indicators(candles(symbol,FRAMES[chart_tf][0])).tail(100)
+        ts=pd.to_datetime(raw.ts,unit='ms',utc=True).dt.tz_convert(KST)
+        fig=go.Figure(go.Candlestick(x=ts,open=raw.open,high=raw.high,low=raw.low,close=raw.close,name='가격'))
+        for k in ['EMA20','EMA50']: fig.add_scatter(x=ts,y=raw[k],name=k,mode='lines')
+        fig.update_layout(height=360,margin=dict(l=5,r=5,t=10,b=5),xaxis_rangeslider_visible=False)
+        st.plotly_chart(fig,use_container_width=True)
+    except ImportError:
+        raw=candles(symbol,FRAMES[chart_tf][0]).tail(100).copy()
+        raw.index=pd.to_datetime(raw.ts,unit='ms',utc=True).dt.tz_convert(KST)
+        st.line_chart(raw.close); st.caption('캔들 차트는 plotly 설치 필요')
+    except Exception as e: st.warning(f'차트 조회 실패: {e}')
+    if direction in ['롱 관심','숏 관심']:
+        r=result['15분']; p=r['종가']; atr=r['ATR']; long=direction=='롱 관심'
+        stop=min(p-1.5*atr,r['지지 참고']) if long else max(p+1.5*atr,r['저항 참고'])
+        risk=abs(p-stop); sign=1 if long else -1
+        targets=[p+sign*risk*1.5,p+sign*risk*2.5]
+        if risk>0 and min(p,stop,*targets)>0:
+            st.subheader('가격 시나리오 (완료된 15분봉 기준)')
+            st.write({'진입 참고':fmt(p),'손절 참고':fmt(stop),'1차 목표':fmt(targets[0]),'2차 목표':fmt(targets[1])})
+            st.caption(f'손절 거리 {risk/p*100:.2f}% · 수수료 및 슬리피지 미반영')
+    else: st.info('시간봉 방향 불일치 또는 데이터 부족: 진입 시나리오 보류')
+    st.caption('분석 갱신 KST '+datetime.now(KST).strftime('%H:%M:%S')+' · 완료된 봉 기준')
+technical()
+
+st.subheader('주요 코인 스캔')
+scan=st.multiselect('스캔 종목',COINS,default=['BTC','XRP','ETH','SOL','SUI'])
+if st.button('스캔 실행'):
+    output=[]
+    for coin in scan:
+        with st.spinner(coin+' 분석 중'):
+            _,direction,bias,errors=analyze(coin+'USDT')
+            output.append({'코인':coin,'신호':direction,'방향성':bias,'오류':'; '.join(errors)})
+    st.session_state.scan_output=output
+    st.session_state.scan_time=datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
+if 'scan_output' in st.session_state:
+    st.caption('스캔 시각 KST '+st.session_state.scan_time)
+    st.dataframe(pd.DataFrame(st.session_state.scan_output),hide_index=True)
+st.caption('방향성 지수는 검증된 확률이 아닙니다. 화면이 열려 있을 때만 자동 갱신됩니다. OI 증감 및 외부 알림은 미구현입니다. 레버리지 거래는 손절 전에 청산될 수 있습니다.')
