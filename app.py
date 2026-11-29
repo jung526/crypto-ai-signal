@@ -6,12 +6,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V4.6', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V4.7', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
 FRAMES = {'15분': ('15m', 900), '30분': ('30m', 1800), '1시간': ('1H', 3600), '4시간': ('4H', 14400)}
-COINS = ['BTC','XRP','ETH','SOL','BNB','DOGE','ADA','SUI','LINK','AVAX','LTC','BCH','TRX','DOT','AAVE','NEAR','OP','SEI','ARB','TON']
+COINS = ['ETH','ADA']
 try:
     password = str(st.secrets.get('APP_PASSWORD',''))
 except Exception:
@@ -115,7 +115,7 @@ def styled_signals(df, column):
     return fn(lambda v: 'color: '+signal_color(v)+'; font-weight: bold',subset=[column]).format(precision=2,na_rep='—')
 
 def rules(symbol):
-    return {'XRPUSDT':(54,66,1.35,3),'ADAUSDT':(53,67,1.25,3)}.get(symbol,(52,68,1.15,2))
+    return {'ADAUSDT':(53,67,1.25,3)}.get(symbol,(52,68,1.15,2))
 
 def quality(d,rsi,vol,symbol):
     low,high,minimum,_=rules(symbol)
@@ -179,7 +179,7 @@ def analyze(symbol):
 
 @st.cache_data(ttl=25,show_spinner=False)
 def snapshot():
-    return {coin:analyze(coin+'USDT') for coin in ['BTC','XRP','ETH','ADA']}
+    return {coin:analyze(coin+'USDT') for coin in COINS}
 
 @st.cache_data(ttl=28,show_spinner=False)
 def derivatives(symbol):
@@ -202,7 +202,7 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V4.6')
+st.title('📈 CRYPTO AI SIGNAL V4.7')
 st.caption('Bitget USDT 선물 | 15분 · 30분 · 1시간 · 4시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
@@ -212,7 +212,7 @@ with st.sidebar:
         st.cache_data.clear(); st.rerun()
     if st.button('로그아웃'):
         st.session_state.authenticated=False; st.rerun()
-selected=st.radio('분석 종목',['BTC','XRP','ETH','ADA'],horizontal=True)
+selected=st.radio('분석 종목',COINS,horizontal=True)
 symbol=selected+'USDT'
 if not hasattr(st,'fragment'):
     st.error('Streamlit 1.37 이상이 필요합니다. requirements.txt를 업데이트하세요.')
@@ -223,14 +223,10 @@ def live():
     try:
         data=tickers()
         st.subheader('실시간 시세 (1초 조회)')
-        for pair in [('BTC','XRP'),('ETH','ADA')]:
-            cols=st.columns(2)
-            for col,coin in zip(cols,pair):
-                t=data.get(coin+'USDT',{})
-                col.metric(coin,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
-        t=data.get(symbol,{})
-        if selected not in ['BTC','XRP','ETH','ADA']:
-            st.metric(symbol,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
+        cols=st.columns(2)
+        for col,coin in zip(cols,COINS):
+            t=data.get(coin+'USDT',{})
+            col.metric(coin,fmt(num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))))
         st.caption('조회 시각 KST '+datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S'))
     except Exception as e: st.error(f'시세 조회 실패: {e}')
 live()
@@ -335,7 +331,7 @@ def technical(snap):
 def scan_all(snap):
     st.subheader('주요 코인 자동 스캔')
     output=[]
-    for coin in ['BTC','XRP','ETH','ADA']:
+    for coin in COINS:
         frames,direction,bias,errors=snap[coin]
         event=frames.get('15분',{}).get('event')
         plan=scenario(frames,direction)
@@ -343,7 +339,7 @@ def scan_all(snap):
         if entry_block(frames,direction): direction='롱 진입 대기' if direction.startswith('롱') else '숏 진입 대기'
         if direction in ('롱 관심','숏 관심') and not plan: direction='신규 진입 보류'
         output.append({'대기 사유':' / '.join(pending) or ('가격 계획 불가' if not plan else '—'),'시장':market_state(frames),'진입가':fmt(plan[0]) if plan else '—','손절가':fmt(plan[1]) if plan else '—','1차 익절':fmt(plan[2][0]) if plan else '—','코인':coin,'신호':direction,'방향성':bias,'15분 다이버전스':event['label']+' '+event['state'] if event else '없음','오류':'; '.join(errors)})
-        # Collect OI history for all four coins, even when not selected.
+        # Collect OI history for both coins, even when not selected.
         oi,funding=derivatives(coin+'USDT'); now=time.time()
         hist=st.session_state.setdefault('oi_history',{}).setdefault(coin+'USDT',[])
         if np.isfinite(oi) and oi>0 and (not hist or now-hist[-1][0]>=25): hist.append((now,oi,funding))
@@ -434,15 +430,15 @@ def backtest(sym, fee, slip, days, end):
                 pos=None
     return pd.DataFrame(trades),pos is not None,int((x.ts>=test_start).sum())
 
-st.subheader('과거 신호 백테스트 V4.6')
+st.subheader('과거 신호 백테스트 V4.7')
 st.caption('15분 완료봉 기준 7·30일. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가가 추천 구간 안일 때만 진입 (슬리피지 포함), 1차 목표 전량 종료, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
 days=st.selectbox('검증 기간 (일)',[7,30])
-coins=st.multiselect('검증 종목',['BTC','XRP','ETH','ADA'],default=['BTC','XRP','ETH','ADA'],key='coins46')
+coins=st.multiselect('검증 종목',COINS,default=COINS,key='coins47')
 fee=st.number_input('편도 수수료 (%)',0.0,1.0,0.06,0.01,key='bt_fee')
 slip=st.number_input('편도 슬리피지 (%)',0.0,1.0,0.02,0.01,key='bt_slip')
 if st.button('백테스트 실행',disabled=not coins):
     end=int(time.time()//900)*900000
-    st.session_state.pop('bt46',None)
+    st.session_state.pop('bt47',None)
     results={}; errors=[]
     started=time.monotonic()
     bar=st.progress(0)
@@ -454,9 +450,9 @@ if st.button('백테스트 실행',disabled=not coins):
             except Exception as e: errors.append(f'{coin}: {e}')
         bar.progress((i+1)/len(coins))
     status.success(f'검증 종료: 성공 {len(results)} / 실패 {len(errors)} · {time.monotonic()-started:.0f}초')
-    st.session_state['bt46']=(results,errors,days,fee,slip,end)
-if 'bt46' in st.session_state:
-    results,errors,d,f,s,end=st.session_state['bt46']
+    st.session_state['bt47']=(results,errors,days,fee,slip,end)
+if 'bt47' in st.session_state:
+    results,errors,d,f,s,end=st.session_state['bt47']
     if (d,f,s,set(results)|{e.split(':')[0] for e in errors}) != (days,fee,slip,set(coins)):
         st.warning('아래는 이전 실행 결과입니다. 현재 설정으로 다시 실행하세요.')
     st.caption(f'{d}일 | 편도 수수료 {f}% / 슬리피지 {s}% | 종료 {pd.to_datetime(end,unit="ms",utc=True).tz_convert(KST)}')
