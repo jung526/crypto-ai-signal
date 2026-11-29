@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V4.0', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V4.1', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
@@ -158,7 +158,7 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V4.0')
+st.title('📈 CRYPTO AI SIGNAL V4.1')
 st.caption('Bitget USDT 선물 | 5분 · 15분 · 1시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
@@ -309,4 +309,57 @@ def combined():
     technical(snap)
     scan_all(snap)
 combined()
-st.caption('소리 자동재생은 브라우저 설정에 따라 차단될 수 있습니다. OI는 앱 세션 기록이며 과거 데이터는 소급하지 않습니다. 방향성 지수는 확률이 아닙니다. 백테스트 및 외부 알림은 미구현입니다.')
+st.caption('소리 자동재생은 브라우저 설정에 따라 차단될 수 있습니다. OI는 앱 세션 기록이며 과거 데이터는 소급하지 않습니다. 방향성 지수는 확률이 아닙니다. 외부 알림은 미구현입니다.')
+
+@st.cache_data(ttl=300,show_spinner=False)
+def backtest(sym, fee, slip):
+    frames={}
+    for name,(interval,seconds) in FRAMES.items():
+        raw=candles(sym,interval)
+        x=raw[raw.ts+seconds*1000<=time.time()*1000].reset_index(drop=True)
+        frames[name]=indicators(x)
+    x=frames['5분']; trades=[]; pos=None; last_signal=None
+    for i in range(80,len(x)-1):
+        r=x.iloc[i]; nxt=x.iloc[i+1]; end=r.ts+300000
+        scores=[]; event=None
+        for name,(_,sec) in FRAMES.items():
+            z=frames[name]; z=z[z.ts+sec*1000<=end]
+            if len(z)<80: break
+            q=z.iloc[-1]
+            scores.append(sum(int(a>b)-int(a<b) for a,b in [(q.close,q.EMA20),(q.EMA20,q.EMA50),(q.MACD,q.signal)])+int(q.RSI>=55)-int(q.RSI<=45))
+            if name=='15분': event=divergence(z,sec)
+        direction=1 if len(scores)==3 and all(s>=2 for s in scores) else -1 if len(scores)==3 and all(s<=-2 for s in scores) else 0
+        if event and event['state']!='무효' and ((direction==1 and event['label']=='하락') or (direction==-1 and event['label']=='상승')): direction=0
+        if pos is None and direction and direction!=last_signal:
+            p=float(nxt.open)*(1+direction*slip); stop=min(r.close-1.5*r.ATR,x.low.iloc[i-19:i+1].min()) if direction==1 else max(r.close+1.5*r.ATR,x.high.iloc[i-19:i+1].max())
+            risk=direction*(p-stop); target=p+direction*1.5*risk
+            if risk>0 and min(p,stop,target)>0: pos=(direction,p,stop,target,nxt.ts)
+        last_signal=direction
+        if pos:
+            d,p,stop,target,start=pos
+            hit_stop=nxt.low<=stop if d==1 else nxt.high>=stop
+            hit_target=nxt.high>=target if d==1 else nxt.low<=target
+            if hit_stop or hit_target:
+                exit_price=(min(stop,nxt.open) if d==1 else max(stop,nxt.open)) if hit_stop else target
+                exit_price*=1-d*slip
+                ret=d*(exit_price-p)/p-fee*(1+exit_price/p)
+                trades.append({'진입 KST':pd.to_datetime(start,unit='ms',utc=True).tz_convert(KST).strftime('%m-%d %H:%M'),'방향':'롱' if d==1 else '숏','순손익(%)':ret*100,'종료':'손절' if hit_stop else '목표'})
+                pos=None
+    return pd.DataFrame(trades),pos is not None,len(x)
+
+st.subheader('과거 신호 백테스트 (시험판)')
+st.caption('최근 최대 240개 5분봉, 초기 80봉 제외. 다음 봉 시가 진입, 1차 목표 또는 손절, 동일 봉 양쪽 도달 시 손절 우선. 펀딩비·청산·레버리지 미반영. 미종료 거래 제외.')
+fee=st.number_input('편도 수수료 (%)',0.0,1.0,0.06,0.01,key='bt_fee')
+slip=st.number_input('편도 슬리피지 (%)',0.0,1.0,0.02,0.01,key='bt_slip')
+if st.button('선택 종목 백테스트 실행'):
+    try:
+        trades,opened,n=backtest(symbol,fee/100,slip/100)
+        st.session_state['bt_result']=(symbol,trades,opened,n,fee,slip)
+    except Exception as e: st.error(f'백테스트 실패: {e}')
+if 'bt_result' in st.session_state:
+    sym,trades,opened,n,f,s=st.session_state['bt_result']
+    st.caption(f'{sym} | {n}개 봉 | 편도 수수료 {f}% / 슬리피지 {s}% | 미종료 {int(opened)}건')
+    if trades.empty: st.info('종료된 거래 없음: 승률 계산 불가')
+    else:
+        returns=trades['순손익(%)']; st.metric('종료 거래 수',len(trades)); st.metric('승률',f'{(returns>0).mean()*100:.1f}%'); st.metric('거래별 순손익 합계 (비복리)',f'{returns.sum():+.2f}%'); st.dataframe(trades,hide_index=True)
+    st.caption('짧은 표본의 탐색적 결과이며 미래 수익을 보장하지 않습니다. 실제 앱과 지표 초기화 구간 차이가 있을 수 있습니다.')
