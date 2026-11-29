@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V3.3', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V3.5', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
@@ -46,7 +46,7 @@ def num(v):
 def fmt(v):
     return f'{v:,.8g}' if np.isfinite(v) else '조회 불가'
 
-@st.cache_data(ttl=4,show_spinner=False)
+@st.cache_data(ttl=0.8,show_spinner=False)
 def tickers():
     return {r['symbol']:r for r in api('/api/v3/market/tickers') if r.get('symbol')}
 
@@ -145,15 +145,16 @@ def derivatives(symbol):
 
 @st.cache_data(ttl=30,show_spinner=False)
 def long_short(symbol):
-    r=requests.get(BASE+'/api/v2/mix/market/long-short',params={'symbol':symbol,'period':'5m'},timeout=8)
+    r=requests.get(BASE+'/api/v3/market/futures-account-long-short',params={'symbol':symbol,'period':'5m'},timeout=8)
     r.raise_for_status(); j=r.json()
-    if j.get('code')!='00000' or not j.get('data'): raise ValueError('ratio unavailable')
+    if j.get('code')!='00000': raise ValueError(str(j.get('code'))+': '+str(j.get('msg')))
+    if not j.get('data'): raise ValueError('API 응답 데이터 없음')
     d=max(j['data'],key=lambda x:num(x.get('ts',0)))
     a,b=num(d.get('longAccountRatio')),num(d.get('shortAccountRatio'))
-    if not np.isfinite(a+b) or a+b<=0: raise ValueError('ratio unavailable')
+    if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V3.3')
+st.title('📈 CRYPTO AI SIGNAL V3.5')
 st.caption('Bitget USDT 선물 | 5분 · 15분 · 1시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
@@ -169,11 +170,11 @@ if not hasattr(st,'fragment'):
     st.error('Streamlit 1.37 이상이 필요합니다. requirements.txt를 업데이트하세요.')
     st.stop()
 
-@st.fragment(run_every=5 if auto else None)
+@st.fragment(run_every=1 if auto else None)
 def live():
     try:
         data=tickers()
-        st.subheader('실시간 시세 (5초 조회)')
+        st.subheader('실시간 시세 (1초 조회)')
         for pair in [('BTC','XRP'),('ETH','ADA')]:
             cols=st.columns(2)
             for col,coin in zip(cols,pair):
