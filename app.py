@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V5.1', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V5.2', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
@@ -217,7 +217,7 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V5.1')
+st.title('📈 CRYPTO AI SIGNAL V5.2')
 st.caption('Bitget USDT 선물 | 15분 · 30분 · 1시간 · 4시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
@@ -398,35 +398,42 @@ def historical(sym, interval, sec, start, end):
         raise ValueError(f'{interval}: 과거 데이터 누락 ({len(x)}/{len(expected)}봉). 결과 산출 중단')
     return x
 
+TEST_BASES = {'5분': ('5m',300), **FRAMES}
+def test_frames(base):
+    return {base: TEST_BASES[base], **FRAMES}
+
 @st.cache_data(ttl=3600,show_spinner=False)
-def load_test_frames(sym,days,end):
+def load_test_frames(sym,days,end,base="15분"):
     frames={}
     start=end-days*86400000
-    for name,(interval,seconds) in FRAMES.items():
+    for name,(interval,seconds) in test_frames(base).items():
         step=seconds*1000
         frames[name]=indicators(historical(sym,interval,seconds,(start//step-240)*step,end//step*step))
     return frames
 
-def backtest(sym, fee, slip, days, end, mode="기존", frames=None, exit_mode="1차 전량", trail_atr=2., first_weight=.3):
+def backtest(sym, fee, slip, days, end, mode="기존", frames=None, exit_mode="1차 전량", trail_atr=2., first_weight=.3, base="15분"):
+    specs=test_frames(base)
+    step=specs[base][1]*1000
     test_start=end-days*86400000
     if frames is None:
-        frames=load_test_frames(sym,days,end)
-    times={k:v.ts.to_numpy()+FRAMES[k][1]*1000 for k,v in frames.items()}
+        frames=load_test_frames(sym,days,end,base)
+    times={k:v.ts.to_numpy()+specs[k][1]*1000 for k,v in frames.items()}
     event_cache={}
     score_arrays={}
     for name,z in frames.items():
         score_arrays[name]=sum((z[a]>z[b]).astype(int)-(z[a]<z[b]).astype(int) for a,b in [('close','EMA20'),('EMA20','EMA50'),('MACD','signal')])+(z.RSI>=55).astype(int)-(z.RSI<=45).astype(int)
-    x=frames['15분']; trades=[]; pos=None; last_signal=None
+    x=frames[base]; trades=[]; pos=None; last_signal=None
     for i in range(max(80,int(np.searchsorted(x.ts.to_numpy(),test_start))-1),len(x)-1):
-        r=x.iloc[i]; nxt=x.iloc[i+1]; end=r.ts+900000
+        r=x.iloc[i]; nxt=x.iloc[i+1]; end=r.ts+step
         scores=[]; event=None
         for name,(_,sec) in FRAMES.items():
             j=int(np.searchsorted(times[name],end,side="right"))
             if j<80: break
             scores.append(int(score_arrays[name].iloc[j-1]))
-            if name=='15분':
-                if j not in event_cache: event_cache[j]=divergence(frames[name].iloc[max(0,j-240):j],sec)
-                event=event_cache[j]
+        j=int(np.searchsorted(times[base],end,side='right'))
+        if j>=80:
+            if j not in event_cache: event_cache[j]=divergence(frames[base].iloc[max(0,j-240):j],specs[base][1])
+            event=event_cache[j]
         direction=1 if len(scores)==4 and all(s>=2 for s in scores) else -1 if len(scores)==4 and all(s<=-2 for s in scores) else 0
         if direction and (not quality(direction,r.RSI,r.vol_ratio,sym) or direction*scores[3]<rules(sym)[3]): direction=0
         if sym=='ADAUSDT' and direction and not ada_filter(direction,{'ADX':r.ADX,'종가':r.close,'EMA20':r.EMA20,'ATR':r.ATR,'prior_high':r.prior_high,'prior_low':r.prior_low},mode): direction=0
@@ -493,15 +500,17 @@ def backtest(sym, fee, slip, days, end, mode="기존", frames=None, exit_mode="1
                 pos=None
     return pd.DataFrame(trades),pos is not None,int((x.ts>=test_start).sum())
 
-st.subheader('과거 신호 백테스트 V5.1')
-st.caption('15분 완료봉 기준 7·30일. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가가 추천 구간 안일 때만 진입 (슬리피지 포함), 1차 목표 전량 종료, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
-days=st.selectbox('검증 기간 (일)',[7,30])
+st.subheader('과거 신호 백테스트 V5.2')
+st.caption('선택 시간봉 완료봉 기준 1·7·30일. 방향 필터는 기존 15분·30분·1시간·4시간 유지. 실시간 전략은 변경하지 않습니다. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가가 추천 구간 안일 때만 진입 (슬리피지 포함), 1차 목표 전량 종료, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
+days=st.selectbox('검증 기간 (일)',[1,7,30],index=1)
+base=st.selectbox('백테스트 진입 시간봉',['5분','15분','30분','1시간'],index=1)
+base_sec=TEST_BASES[base][1]
 coins=st.multiselect('검증 종목',COINS,default=COINS,key='coins48')
 fee=st.number_input('편도 수수료 (%)',0.0,1.0,0.06,0.01,key='bt_fee')
 slip=st.number_input('편도 슬리피지 (%)',0.0,1.0,0.02,0.01,key='bt_slip')
 if st.button('백테스트 실행',disabled=not coins):
-    end=int(time.time()//900)*900000
-    st.session_state.pop('bt48',None)
+    end=int(time.time()//base_sec)*base_sec*1000
+    st.session_state.pop('bt52',None)
     results={}; errors=[]
     started=time.monotonic()
     bar=st.progress(0)
@@ -509,16 +518,16 @@ if st.button('백테스트 실행',disabled=not coins):
     for i,coin in enumerate(coins):
         status.info(f'{i+1}/{len(coins)} {coin} 검증 중 · '+(f'예상 남은 시간 {(time.monotonic()-started)/i*(len(coins)-i):.0f}초' if i else '예상 시간 계산 대기'))
         with st.spinner(f'{coin} 과거 데이터 수집 및 검증 중'):
-            try: results[coin]=backtest(coin+'USDT',fee/100,slip/100,days,end)
+            try: results[coin]=backtest(coin+'USDT',fee/100,slip/100,days,end,base=base)
             except Exception as e: errors.append(f'{coin}: {e}')
         bar.progress((i+1)/len(coins))
     status.success(f'검증 종료: 성공 {len(results)} / 실패 {len(errors)} · {time.monotonic()-started:.0f}초')
-    st.session_state['bt48']=(results,errors,days,fee,slip,end)
-if 'bt48' in st.session_state:
-    results,errors,d,f,s,end=st.session_state['bt48']
-    if (d,f,s,set(results)|{e.split(':')[0] for e in errors}) != (days,fee,slip,set(coins)):
+    st.session_state['bt52']=(results,errors,days,fee,slip,end,base)
+if 'bt52' in st.session_state:
+    results,errors,d,f,s,end,b=st.session_state['bt52']
+    if (d,f,s,b,set(results)|{e.split(':')[0] for e in errors}) != (days,fee,slip,base,set(coins)):
         st.warning('아래는 이전 실행 결과입니다. 현재 설정으로 다시 실행하세요.')
-    st.caption(f'{d}일 | 편도 수수료 {f}% / 슬리피지 {s}% | 종료 {pd.to_datetime(end,unit="ms",utc=True).tz_convert(KST)}')
+    st.caption(f'{d}일 · {b}봉 | 편도 수수료 {f}% / 슬리피지 {s}% | 종료 {pd.to_datetime(end,unit="ms",utc=True).tz_convert(KST)}')
     for e in errors: st.error(e)
     summary=[]; curves={}
     for coin,(trades,opened,n) in results.items():
@@ -545,12 +554,12 @@ st.caption('기존 실시간 전략은 유지합니다. 아래는 추가 필터 
 ada_date=st.date_input('ADA 비교 종료일 (한국시간)',value=pd.Timestamp.now(tz=KST).date(),max_value=pd.Timestamp.now(tz=KST).date())
 if st.button('ADA 전략 13종 비교 실행'):
     try:
-        cutoff=int(time.time()//900)*900000 if ada_date==pd.Timestamp.now(tz=KST).date() else int(pd.Timestamp(ada_date,tz=KST).timestamp()*1000)
+        cutoff=int(time.time()//base_sec)*base_sec*1000 if ada_date==pd.Timestamp.now(tz=KST).date() else int(pd.Timestamp(ada_date,tz=KST).timestamp()*1000)
         with st.spinner('ADA 데이터 수집 및 전략 비교 중'):
-            data=load_test_frames('ADAUSDT',days,cutoff)
+            data=load_test_frames('ADAUSDT',days,cutoff,base)
             rows=[]
             for mode,exit_kind in [(m,'1차 전량') for m in ['기존','추세 강화','돌파','눌림목','복합','밴드 반등','RSI 반전','MACD 전환','MACD+RSI','MACD+거래량','MACD+ADX']]+[('MACD 전환','분할 익절'),('MACD 전환','추적 손절')]:
-                trades,opened,n=backtest('ADAUSDT',fee/100,slip/100,days,cutoff,mode,data,exit_mode=exit_kind)
+                trades,opened,n=backtest('ADAUSDT',fee/100,slip/100,days,cutoff,mode,data,exit_mode=exit_kind,base=base)
                 r=trades['순손익(%)'] if len(trades) else pd.Series(dtype=float)
                 curve=np.r_[0,r.cumsum().to_numpy()]
                 row={'전략':mode if exit_kind=='1차 전량' else mode+' / '+exit_kind,'거래':len(r),'미종료':int(opened),'승률(%)':100*(r>0).mean() if len(r) else np.nan,'순손익 합계(%)':r.sum(),'최대 낙폭(%p)':(np.maximum.accumulate(curve)-curve).max()}
@@ -558,11 +567,12 @@ if st.button('ADA 전략 13종 비교 실행'):
                     part=trades.loc[trades['방향']==side,'순손익(%)'] if len(trades) else r
                     row[side+' 거래']=len(part); row[side+' 승률(%)']=100*(part>0).mean() if len(part) else np.nan; row[side+' 순손익(%)']=part.sum()
                 rows.append(row)
-            st.session_state['ada_compare51']=(pd.DataFrame(rows),days,fee,slip,cutoff)
+            st.session_state['ada_compare52']=(pd.DataFrame(rows),days,fee,slip,cutoff,base)
     except Exception as e: st.error(str(e))
-if 'ada_compare51' in st.session_state:
-    table,dd,ff,ss,tt=st.session_state['ada_compare51']
-    st.caption(f'{dd}일 · 편도 비용 {ff}% + {ss}% · 종료 {pd.to_datetime(tt,unit="ms",utc=True).tz_convert(KST)}')
+if 'ada_compare52' in st.session_state:
+    table,dd,ff,ss,tt,bb=st.session_state['ada_compare52']
+    if (dd,ff,ss,bb)!=(days,fee,slip,base): st.warning('이전 실행 결과입니다. 다시 실행하세요.')
+    st.caption(f'{dd}일 · {bb}봉 · 편도 비용 {ff}% + {ss}% · 종료 {pd.to_datetime(tt,unit="ms",utc=True).tz_convert(KST)}')
     st.dataframe(table.round(2),hide_index=True)
 
 
@@ -571,21 +581,22 @@ st.caption('시장 적응: 진입 시 1시간·4시간 방향 점수 각각 3 �
 from datetime import timedelta
 cutoff_date=st.date_input('비교 종료일 (한국시간 자정, 오늘은 현재 완료봉)',value=pd.Timestamp.now(tz=KST).date(),max_value=pd.Timestamp.now(tz=KST).date())
 if st.button('ETH 익절 전략 18종 비교 실행'):
-    st.session_state.pop('eth51',None)
+    st.session_state.pop('eth52',None)
     try:
-        cutoff=min(int(time.time()//900)*900000,int(pd.Timestamp(cutoff_date,tz=KST).timestamp()*1000)) if cutoff_date!=pd.Timestamp.now(tz=KST).date() else int(time.time()//900)*900000
+        cutoff=min(int(time.time()//base_sec)*base_sec*1000,int(pd.Timestamp(cutoff_date,tz=KST).timestamp()*1000)) if cutoff_date!=pd.Timestamp.now(tz=KST).date() else int(time.time()//base_sec)*base_sec*1000
         with st.spinner('ETH 전략 비교 중'):
-            data=load_test_frames('ETHUSDT',days,cutoff); rows=[]
+            data=load_test_frames('ETHUSDT',days,cutoff,base); rows=[]
             for mode,atr,weight in [(m,2.,.3) for m in ['1차 전량','2차 전량','3차 전량','분할 익절','추세 반전','시장 적응']]+[('추적 손절',a,w) for a in [1.5,2.,2.5,3.] for w in [.2,.3,.5]]:
-                t,opened,n=backtest('ETHUSDT',fee/100,slip/100,days,cutoff,frames=data,exit_mode=mode,trail_atr=atr,first_weight=weight)
+                t,opened,n=backtest('ETHUSDT',fee/100,slip/100,days,cutoff,frames=data,exit_mode=mode,trail_atr=atr,first_weight=weight,base=base)
                 r=t['순손익(%)'] if len(t) else pd.Series(dtype=float); curve=np.r_[0,r.cumsum().to_numpy()]; losses=r[r<0]; wins=r[r>0]
                 rows.append({'전략':f'ATR {atr:g} / {weight:.0%}' if mode=='추적 손절' else mode,'거래':len(r),'미종료':int(opened),'승률(%)':100*(r>0).mean() if len(r) else np.nan,'순손익 합계(%)':r.sum(),'평균 순손익(%)':r.mean(),'최대 낙폭(%p)':(np.maximum.accumulate(curve)-curve).max(),'PF':wins.sum()/abs(losses.sum()) if len(losses) else np.nan})
                 for side in ['롱','숏']:
                     part=t.loc[t['방향']==side,'순손익(%)'] if len(t) else r
                     rows[-1][side+' 거래']=len(part); rows[-1][side+' 승률(%)']=100*(part>0).mean() if len(part) else np.nan; rows[-1][side+' 순손익(%)']=part.sum()
-            st.session_state['eth51']=(pd.DataFrame(rows),days,fee,slip,cutoff)
+            st.session_state['eth52']=(pd.DataFrame(rows),days,fee,slip,cutoff,base)
     except Exception as e: st.error(str(e))
-if 'eth51' in st.session_state:
-    table,dd,ff,ss,tt=st.session_state['eth51']
-    st.caption(f'{dd}일 · 편도 비용 {ff}% + {ss}% · 종료 {pd.to_datetime(tt,unit="ms",utc=True).tz_convert(KST)}')
+if 'eth52' in st.session_state:
+    table,dd,ff,ss,tt,bb=st.session_state['eth52']
+    if (dd,ff,ss,bb)!=(days,fee,slip,base): st.warning('이전 실행 결과입니다. 다시 실행하세요.')
+    st.caption(f'{dd}일 · {bb}봉 · 편도 비용 {ff}% + {ss}% · 종료 {pd.to_datetime(tt,unit="ms",utc=True).tz_convert(KST)}')
     st.dataframe(table.round(2),hide_index=True)
