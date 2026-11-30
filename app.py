@@ -6,11 +6,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title='CRYPTO AI SIGNAL V5.2', page_icon='📈', layout='wide')
+st.set_page_config(page_title='CRYPTO AI SIGNAL V5.3', page_icon='📈', layout='wide')
 KST = timezone(timedelta(hours=9))
 BASE = 'https://api.bitget.com'
 CATEGORY = 'USDT-FUTURES'
-FRAMES = {'15분': ('15m', 900), '30분': ('30m', 1800), '1시간': ('1H', 3600), '4시간': ('4H', 14400)}
+FRAMES = {'5분': ('5m',300), '15분': ('15m', 900), '30분': ('30m', 1800), '1시간': ('1H', 3600), '4시간': ('4H', 14400)}
 COINS = ['ETH','ADA']
 try:
     password = str(st.secrets.get('APP_PASSWORD',''))
@@ -121,8 +121,8 @@ def signal_color(value):
     if '보류' in str(value): return '#D97706'
     return LONG_COLOR if '롱' in str(value) else SHORT_COLOR if '숏' in str(value) else '#64748B'
 def entry_block(result, direction):
-    event=result.get('15분',{}).get('event')
-    return bool(event and event['state']!='무효' and ((direction=='롱 관심' and event['label']=='하락') or (direction=='숏 관심' and event['label']=='상승')))
+    event=result.get('5분',{}).get('event')
+    return bool(event and event['state']!='무효' and ((direction.startswith('롱') and event['label']=='하락') or (direction.startswith('숏') and event['label']=='상승')))
 
 def styled_signals(df, column):
     style=df.style
@@ -136,17 +136,15 @@ def quality(d,rsi,vol,symbol):
     low,high,minimum,_=rules(symbol)
     return bool(np.isfinite(rsi) and np.isfinite(vol) and vol>=minimum and (low<=rsi<=high if d==1 else 100-high<=rsi<=100-low))
 
-def reasons(result,d,symbol):
-    low,high,minimum,trend=rules(symbol)
+def reasons(result,d,symbol,base='5분'):
     out=[]
-    for name in FRAMES:
+    for name,threshold in [(base,2),('15분',1),('30분',0)]:
         r=result.get(name)
         if not r: out.append(name+' 데이터 부족'); continue
-        if d*r['score']<(trend if name=='4시간' else 2): out.append(name+' 추세 조건 미충족')
-    r=result.get('15분',{})
-    a,b=(low,high) if d==1 else (100-high,100-low)
-    if not a<=r.get('RSI',np.nan)<=b: out.append(f'RSI 조건 {a}~{b} 미충족')
-    if not r.get('거래량 배율',np.nan)>=minimum: out.append(f'거래량 {minimum}배 미충족')
+        if d*r['score']<threshold: out.append(name+' 추세 조건 미충족')
+    r=result.get(base,{})
+    if not (50<=r.get('RSI',np.nan)<=72 if d==1 else 28<=r.get('RSI',np.nan)<=50): out.append('RSI 조건 미충족')
+    if not r.get('거래량 배율',np.nan)>=0.9: out.append('거래량 0.9배 미충족')
     if entry_block(result,'롱 관심' if d==1 else '숏 관심'): out.append('반대 다이버전스')
     return out
 
@@ -156,18 +154,13 @@ def market_state(result):
     return '상승 추세' if min(a,b)>=2 else '하락 추세' if max(a,b)<=-2 else '혼조·횡보 후보'
 
 def scenario(result,direction):
-    r=result.get('15분',{})
+    r=result.get('5분',{})
     if not r or not direction.startswith(('롱','숏')): return None
-    return price_plan(1 if direction.startswith('롱') else -1,r['종가'],r['ATR'],r['지지 참고'],r['저항 참고'])
+    return price_plan(1 if direction.startswith('롱') else -1,r['종가'],r['ATR'],0,0)
 
 def price_plan(d,p,atr,support,resistance):
-    if not all(np.isfinite(v) for v in (p,atr,support,resistance)) or p<=0 or atr<=0: return None
-    stop=min(p-1.2*atr,support-.1*atr) if d==1 else max(p+1.2*atr,resistance+.1*atr)
-    risk=d*(p-stop)
-    if risk<=0 or risk>3*atr: return None
-    targets=[p+d*risk*k for k in (1.5,2.5,3.5)]
-    if min(stop,*targets)<=0: return None
-    return p,stop,targets,p-.2*atr,p+.2*atr
+    if not np.isfinite(p) or p<=0: return None
+    return p,p*(1-d*.004),[p*(1+d*k) for k in (.005,.008,.012)],p*.999,p*1.001
 
 def analyze(symbol):
     result={}; errors=[]
@@ -182,14 +175,13 @@ def analyze(symbol):
             result[name]={'event':event,'다이버전스':event['label']+' '+event['state'] if event else '없음','score':score,'StochK':r.StochK,'StochD':r.StochD,'구름 상단':max(r.CloudA,r.CloudB),'구름 하단':min(r.CloudA,r.CloudB),'RSI':r.RSI,'EMA20':r.EMA20,'EMA50':r.EMA50,'MACD':r.MACD,'거래량 배율':r.vol_ratio,'ATR':r.ATR,'지지 참고':x.low.tail(20).min(),'저항 참고':x.high.tail(20).max(),'종가':r.close,'ADX':r.ADX,'BBupper':r.BBupper,'BBlower':r.BBlower,'prior_high':r.prior_high,'prior_low':r.prior_low,'ts':r.ts}
         except Exception as e: errors.append(f'{name}: {e}')
     direction='데이터 부족'; bias=np.nan
-    if len(result)==4:
+    if len(result)==len(FRAMES):
         scores=[result[k]['score'] for k in FRAMES]
-        bias=50+10*sum(s*w for s,w in zip(scores,[.20,.25,.30,.25]))
-        direction='롱 관심' if all(s>=2 for s in scores) else '숏 관심' if all(s<=-2 for s in scores) else '롱 진입 대기' if scores[1]>=2 and scores[2]>=2 else '숏 진입 대기' if scores[1]<=-2 and scores[2]<=-2 else '관망'
-        if direction in ('롱 관심','숏 관심'):
-            d=1 if direction=='롱 관심' else -1
-            r=result['15분']
-            if not quality(d,r['RSI'],r['거래량 배율'],symbol) or d*scores[3]<rules(symbol)[3]: direction='롱 진입 대기' if d==1 else '숏 진입 대기'
+        bias=50+10*sum(v*w for v,w in zip(scores,[.35,.25,.20,.15,.05]))
+        d=1 if scores[0]>=2 else -1 if scores[0]<=-2 else 0
+        direction='관망'
+        if d:
+            direction=('롱' if d==1 else '숏')+(' 진입 대기' if reasons(result,d,symbol) else ' 관심')
     return result,direction,bias,errors
 
 @st.cache_data(ttl=25,show_spinner=False)
@@ -217,8 +209,8 @@ def long_short(symbol):
     if not np.isfinite(a+b) or a<0 or b<0 or a+b<=0: raise ValueError('계정 비율 필드 누락 또는 비정상')
     return f'롱 {100*a/(a+b):.2f}% / 숏 {100*b/(a+b):.2f}%'
 
-st.title('📈 CRYPTO AI SIGNAL V5.2')
-st.caption('Bitget USDT 선물 | 15분 · 30분 · 1시간 · 4시간 | 자동매매 없음')
+st.title('📈 CRYPTO AI SIGNAL V5.3')
+st.caption('Bitget USDT 선물 | 5분 · 15분 · 30분 · 1시간 · 4시간 | 자동매매 없음')
 with st.sidebar:
     auto=st.toggle('자동 갱신',value=True)
     sound=st.toggle('신호 소리 알림',value=False)
@@ -316,11 +308,11 @@ def technical(snap):
         raw.index=pd.to_datetime(raw.ts,unit='ms',utc=True).dt.tz_convert(KST)
         st.line_chart(raw.close); st.caption('캔들 차트는 plotly 설치 필요')
     except Exception as e: st.warning(f'차트 조회 실패: {e}')
-    opposite=result.get('15분',{}).get('event')
+    opposite=result.get('5분',{}).get('event')
     blocked=entry_block(result,direction)
-    if blocked: st.warning('15분봉 반대 다이버전스: 신규 진입 시나리오 보류')
-    if direction.startswith(('롱','숏')) and '15분' in result:
-        r=result['15분']; d=1 if direction.startswith('롱') else -1
+    if blocked: st.warning('5분봉 반대 다이버전스: 신규 진입 시나리오 보류')
+    if direction.startswith(('롱','숏')) and '5분' in result:
+        r=result['5분']; d=1 if direction.startswith('롱') else -1
         pending=reasons(result,d,symbol)
         st.write('시장 상태: '+market_state(result))
         if pending: st.info('진입 대기 사유: '+ ' / '.join(pending))
@@ -328,10 +320,10 @@ def technical(snap):
         if plan:
             p,stop,targets,lo,hi=plan
             st.subheader('조건부 예상 가격 (진입 대기)' if pending else '추천 진입 · 손절 · 익절 가격 (USDT)')
-            st.caption('다음 15분봉 종료 시 재평가: '+pd.to_datetime(r['ts']+1800000,unit='ms',utc=True).tz_convert(KST).strftime('%H:%M KST'))
+            st.caption('다음 5분봉 종료 시 재평가: '+pd.to_datetime(r['ts']+600000,unit='ms',utc=True).tz_convert(KST).strftime('%H:%M KST'))
             st.markdown(f'<strong style="color:{signal_color(direction)}">{direction}</strong>',unsafe_allow_html=True)
             st.table(pd.DataFrame({'항목':['추천 진입가','진입 구간','손절가','1차 익절','2차 익절','3차 익절','지지선','저항선'],'가격':[fmt(p),fmt(lo)+' ~ '+fmt(hi),fmt(stop),*[fmt(t) for t in targets],fmt(r['지지 참고']),fmt(r['저항 참고'])]}))
-            st.caption(f'손절 거리 {abs(p-stop)/p*100:.2f}% · 목표 손익비 1:1.5 / 1:2.5 / 1:3.5 (비용 전)')
+            st.caption(f'손절 거리 {abs(p-stop)/p*100:.2f}% · 목표 손익비 1:1.25 / 1:2 / 1:3 (비용 전)')
             try:
                 t=tickers().get(symbol,{})
                 current=num(t.get('lastPrice') or t.get('lastPr') or t.get('last'))
@@ -348,18 +340,18 @@ def scan_all(snap):
     output=[]
     for coin in COINS:
         frames,direction,bias,errors=snap[coin]
-        event=frames.get('15분',{}).get('event')
+        event=frames.get('5분',{}).get('event')
         plan=scenario(frames,direction)
         pending=reasons(frames,1 if direction.startswith('롱') else -1,coin+'USDT') if direction.startswith(('롱','숏')) else []
         if entry_block(frames,direction): direction='롱 진입 대기' if direction.startswith('롱') else '숏 진입 대기'
         if direction in ('롱 관심','숏 관심') and not plan: direction='신규 진입 보류'
-        output.append({'대기 사유':' / '.join(pending) or ('가격 계획 불가' if not plan else '—'),'시장':market_state(frames),'진입가':fmt(plan[0]) if plan else '—','손절가':fmt(plan[1]) if plan else '—','1차 익절':fmt(plan[2][0]) if plan else '—','코인':coin,'신호':direction,'방향성':bias,'15분 다이버전스':event['label']+' '+event['state'] if event else '없음','오류':'; '.join(errors)})
+        output.append({'대기 사유':' / '.join(pending) or ('가격 계획 불가' if not plan else '—'),'시장':market_state(frames),'진입가':fmt(plan[0]) if plan else '—','손절가':fmt(plan[1]) if plan else '—','1차 익절':fmt(plan[2][0]) if plan else '—','코인':coin,'신호':direction,'방향성':bias,'5분 다이버전스':event['label']+' '+event['state'] if event else '없음','오류':'; '.join(errors)})
         # Collect OI history for both coins, even when not selected.
         oi,funding=derivatives(coin+'USDT'); now=time.time()
         hist=st.session_state.setdefault('oi_history',{}).setdefault(coin+'USDT',[])
         if np.isfinite(oi) and oi>0 and (not hist or now-hist[-1][0]>=25): hist.append((now,oi,funding))
         hist[:]=[v for v in hist if now-v[0]<=3900]
-    st.dataframe(styled_signals(pd.DataFrame(output)[['코인','신호','진입가','손절가','1차 익절','방향성','15분 다이버전스','시장','대기 사유','오류']],'신호'),hide_index=True)
+    st.dataframe(styled_signals(pd.DataFrame(output)[['코인','신호','진입가','손절가','1차 익절','방향성','5분 다이버전스','시장','대기 사유','오류']],'신호'),hide_index=True)
     st.caption('대기 상태의 가격은 조건부 예상값이며 진입 허가가 아닙니다.')
     st.caption('스캔 KST '+datetime.now(KST).strftime('%H:%M:%S'))
     signals={r['코인']:r['신호'] for r in output}
@@ -434,14 +426,17 @@ def backtest(sym, fee, slip, days, end, mode="기존", frames=None, exit_mode="1
         if j>=80:
             if j not in event_cache: event_cache[j]=divergence(frames[base].iloc[max(0,j-240):j],specs[base][1])
             event=event_cache[j]
-        direction=1 if len(scores)==4 and all(s>=2 for s in scores) else -1 if len(scores)==4 and all(s<=-2 for s in scores) else 0
-        if direction and (not quality(direction,r.RSI,r.vol_ratio,sym) or direction*scores[3]<rules(sym)[3]): direction=0
+        direction=0
+        if len(scores)==len(FRAMES):
+            for d in (1,-1):
+                if d*scores[list(FRAMES).index(base)]>=2 and d*scores[1]>=1 and d*scores[2]>=0 and r.vol_ratio>=.9 and (50<=r.RSI<=72 if d==1 else 28<=r.RSI<=50):
+                    direction=d; break
         if sym=='ADAUSDT' and direction and not ada_filter(direction,{'ADX':r.ADX,'종가':r.close,'EMA20':r.EMA20,'ATR':r.ATR,'prior_high':r.prior_high,'prior_low':r.prior_low},mode): direction=0
         if sym=='ADAUSDT' and mode in ['밴드 반등','RSI 반전','MACD 전환','MACD+RSI','MACD+거래량','MACD+ADX']:
             prev=x.iloc[i-1]; direction=0
-            if len(scores)==4:
+            if len(scores)==len(FRAMES):
                 for side in (1,-1):
-                    if side*scores[3]<0: continue
+                    if side*scores[4]<0: continue
                     if mode=='밴드 반등': hit=(prev.close<prev.BBlower and r.close>=r.BBlower) if side==1 else (prev.close>prev.BBupper and r.close<=r.BBupper)
                     elif mode=='RSI 반전': hit=(prev.RSI<30<=r.RSI) if side==1 else (prev.RSI>70>=r.RSI)
                     else: hit=side*(prev.MACD-prev.signal)<=0 and side*(r.MACD-r.signal)>0
@@ -450,13 +445,13 @@ def backtest(sym, fee, slip, days, end, mode="기존", frames=None, exit_mode="1
                     if mode=='MACD+ADX': hit=hit and r.ADX>=25
                     if hit and r.vol_ratio>=1: direction=side; break
         if event and event['state']!='무효' and ((direction==1 and event['label']=='하락') or (direction==-1 and event['label']=='상승')): direction=0
-        if pos is None and direction and direction!=last_signal:
+        if pos is None and direction :
             plan=price_plan(direction,r.close,r.ATR,x.low.iloc[i-19:i+1].min(),x.high.iloc[i-19:i+1].max())
             if plan:
                 ref,stop,targets,lo,hi=plan
                 p=float(nxt.open)*(1+direction*slip)
                 if lo<=p<=hi and direction*(p-stop)>0 and direction*(targets[0]-p)>0:
-                    chosen_exit=('2차 전량' if direction*scores[2]>=3 and direction*scores[3]>=3 and r.ADX>=25 else '1차 전량') if exit_mode=='시장 적응' else exit_mode
+                    chosen_exit=('2차 전량' if direction*scores[3]>=3 and direction*scores[4]>=3 and r.ADX>=25 else '1차 전량') if exit_mode=='시장 적응' else exit_mode
                     pos=(direction,p,stop,targets[0],nxt.ts) if chosen_exit=="1차 전량" else {"d":direction,"p":p,"stop":stop,"initial":stop,"targets":targets,"ts":nxt.ts,"remaining":1.0,"ret":0.0,"stage":0,"atr":float(r.ATR),"exit_mode":chosen_exit}
         last_signal=direction
         if isinstance(pos,dict):
@@ -500,17 +495,17 @@ def backtest(sym, fee, slip, days, end, mode="기존", frames=None, exit_mode="1
                 pos=None
     return pd.DataFrame(trades),pos is not None,int((x.ts>=test_start).sum())
 
-st.subheader('과거 신호 백테스트 V5.2')
-st.caption('선택 시간봉 완료봉 기준 1·7·30일. 방향 필터는 기존 15분·30분·1시간·4시간 유지. 실시간 전략은 변경하지 않습니다. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가가 추천 구간 안일 때만 진입 (슬리피지 포함), 1차 목표 전량 종료, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
+st.subheader('과거 신호 백테스트 V5.3')
+st.caption('선택 시간봉 완료봉 기준 1·7·30일. 단기 전략: 선택 봉 및 15분·30분 방향 필터, 손절 0.4%, 목표 0.5/0.8/1.2%. 실시간은 5분봉 기준. 초기 지표용 과거 봉 별도 조회. 다음 봉 시가가 추천 구간 안일 때만 진입 (슬리피지 포함), 1차 목표 전량 종료, 동일 봉 손절·목표 도달 시 손절 우선. 펀딩비·레버리지·강제청산 미반영. 미종료 거래 제외. 장기 조회는 수 분 이상 걸릴 수 있습니다.')
 days=st.selectbox('검증 기간 (일)',[1,7,30],index=1)
-base=st.selectbox('백테스트 진입 시간봉',['5분','15분','30분','1시간'],index=1)
+base=st.selectbox('백테스트 진입 시간봉',['5분','15분','30분','1시간'],index=0)
 base_sec=TEST_BASES[base][1]
 coins=st.multiselect('검증 종목',COINS,default=COINS,key='coins48')
 fee=st.number_input('편도 수수료 (%)',0.0,1.0,0.06,0.01,key='bt_fee')
 slip=st.number_input('편도 슬리피지 (%)',0.0,1.0,0.02,0.01,key='bt_slip')
 if st.button('백테스트 실행',disabled=not coins):
     end=int(time.time()//base_sec)*base_sec*1000
-    st.session_state.pop('bt52',None)
+    st.session_state.pop('bt53',None)
     results={}; errors=[]
     started=time.monotonic()
     bar=st.progress(0)
@@ -522,9 +517,9 @@ if st.button('백테스트 실행',disabled=not coins):
             except Exception as e: errors.append(f'{coin}: {e}')
         bar.progress((i+1)/len(coins))
     status.success(f'검증 종료: 성공 {len(results)} / 실패 {len(errors)} · {time.monotonic()-started:.0f}초')
-    st.session_state['bt52']=(results,errors,days,fee,slip,end,base)
-if 'bt52' in st.session_state:
-    results,errors,d,f,s,end,b=st.session_state['bt52']
+    st.session_state['bt53']=(results,errors,days,fee,slip,end,base)
+if 'bt53' in st.session_state:
+    results,errors,d,f,s,end,b=st.session_state['bt53']
     if (d,f,s,b,set(results)|{e.split(':')[0] for e in errors}) != (days,fee,slip,base,set(coins)):
         st.warning('아래는 이전 실행 결과입니다. 현재 설정으로 다시 실행하세요.')
     st.caption(f'{d}일 · {b}봉 | 편도 수수료 {f}% / 슬리피지 {s}% | 종료 {pd.to_datetime(end,unit="ms",utc=True).tz_convert(KST)}')
@@ -577,7 +572,7 @@ if 'ada_compare52' in st.session_state:
 
 
 st.subheader('ETH 익절 전략 18종 비교')
-st.caption('시장 적응: 진입 시 1시간·4시간 방향 점수 각각 3 이상(해당 방향), ADX 25 이상이면 2차 전량, 아니면 1차 전량. 진입 조건 동일. 분할 30/30/40%, 추적은 1차 20/30/50% 후 진입 ATR 1.5/2/2.5/3배 거리. 변경 손절은 다음 봉부터 적용. 미종료 거래 전체 제외. 실시간 전략은 변경하지 않습니다.')
+st.caption('시장 적응: 진입 시 1시간·4시간 방향 점수 각각 3 이상(해당 방향), ADX 25 이상이면 2차 전량, 아니면 1차 전량. 진입 조건 동일. 분할 30/30/40%, 추적은 1차 20/30/50% 후 진입 ATR 1.5/2/2.5/3배 거리. 변경 손절은 다음 봉부터 적용. 미종료 거래 전체 제외. 비교 전략은 실시간에 자동 적용되지 않습니다.')
 from datetime import timedelta
 cutoff_date=st.date_input('비교 종료일 (한국시간 자정, 오늘은 현재 완료봉)',value=pd.Timestamp.now(tz=KST).date(),max_value=pd.Timestamp.now(tz=KST).date())
 if st.button('ETH 익절 전략 18종 비교 실행'):
